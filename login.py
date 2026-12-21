@@ -1,8 +1,9 @@
 """Sign in to Gmail (read-only) and print the account's email address and history ID.
 
-Credentials are read from %APPDATA%\\application-tracker\\credentials.json
-(an OAuth client of type "Desktop app" downloaded from Google Cloud Console).
-The resulting token is cached in %APPDATA%\\application-tracker\\token.json.
+File locations come from config.json (project root):
+``credentials_path`` is the OAuth client of type "Desktop app" downloaded from
+Google Cloud Console, and ``token_path`` is where the resulting token is cached.
+Environment variables such as %APPDATA% in the paths are expanded.
 """
 
 import os
@@ -15,11 +16,21 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 
+from db import load_config
+
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 
-APP_DIR = Path(os.environ["APPDATA"]) / "application-tracker"
-CREDENTIALS_PATH = APP_DIR / "credentials.json"
-TOKEN_PATH = APP_DIR / "token.json"
+
+def _config_path(key: str) -> Path:
+    raw = load_config()[key]
+    path = Path(os.path.expandvars(os.path.expanduser(raw)))
+    if "%" in str(path) or "$" in str(path):
+        raise ValueError(f"Unexpanded environment variable in {key}: {raw}")
+    return path
+
+
+CREDENTIALS_PATH = _config_path("credentials_path")
+TOKEN_PATH = _config_path("token_path")
 
 
 def load_token() -> Credentials | None:
@@ -47,7 +58,7 @@ def sign_in() -> Credentials:
 
 
 def save_token(creds: Credentials) -> None:
-    APP_DIR.mkdir(parents=True, exist_ok=True)
+    TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
     TOKEN_PATH.write_text(creds.to_json(), encoding="utf-8")
 
 
