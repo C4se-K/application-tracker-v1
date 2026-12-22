@@ -2,5 +2,6 @@
   "db_path": "%APPDATA%/application-tracker/tracker.db",
   "credentials_path": "%APPDATA%/application-tracker/credentials.json",
   "token_path": "%APPDATA%/application-tracker/token.json",
-  "fallback_email_count": 100
+  "fallback_email_count": 100,
+  "loop_interval_minutes": 30
 }

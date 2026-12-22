@@ -1,4 +1,4 @@
-"""SQLite log of Gmail scrape runs.
+"""SQLite log of Gmail scrape runs and of per-email processing errors.
 
 The database path comes from ``db_path`` in config.json (project root).
 Environment variables such as %APPDATA% in the path are expanded.
@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -50,6 +51,19 @@ CREATE TABLE IF NOT EXISTS scrape_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_scrape_runs_succeeded_id
     ON scrape_runs (succeeded, id);
+
+CREATE TABLE IF NOT EXISTS process_errors (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at_utc TEXT    NOT NULL,
+    scrape_run_id   INTEGER REFERENCES scrape_runs (id),
+    message_id      TEXT    NOT NULL,
+    error_type      TEXT,
+    error_message   TEXT    NOT NULL,
+    traceback       TEXT,
+    audited         INTEGER NOT NULL DEFAULT 0 CHECK (audited IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS idx_process_errors_audited_id
+    ON process_errors (audited, id);
 """
 
 
@@ -187,6 +201,60 @@ def last_successful_history_id(conn: sqlite3.Connection) -> int | None:
         "WHERE succeeded = 1 ORDER BY id DESC LIMIT 1"
     ).fetchone()
     return None if row is None else row["latest_history_id"]
+
+
+def record_process_error(
+    conn: sqlite3.Connection,
+    *,
+    message_id: str,
+    error: BaseException | str,
+    scrape_run_id: int | None = None,
+) -> int:
+    """Log an error raised while processing one email (unaudited). Returns the new row id."""
+    if isinstance(error, BaseException):
+        error_type = type(error).__name__
+        error_message = str(error) or error_type
+        tb = "".join(traceback.format_exception(error))
+    else:
+        error_type = None
+        error_message = error or "unknown error"
+        tb = None
+    with conn:
+        cur = conn.execute(
+            """
+            INSERT INTO process_errors (
+                occurred_at_utc, scrape_run_id, message_id,
+                error_type, error_message, traceback
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (_utc_now().isoformat(), scrape_run_id, message_id, error_type, error_message, tb),
+        )
+    return cur.lastrowid
+
+
+def link_process_errors(
+    conn: sqlite3.Connection, error_ids: list[int], scrape_run_id: int | None
+) -> None:
+    """Attach already-logged process errors to the scrape run they belong to."""
+    if not error_ids or scrape_run_id is None:
+        return
+    with conn:
+        conn.executemany(
+            "UPDATE process_errors SET scrape_run_id = ? WHERE id = ?",
+            [(scrape_run_id, error_id) for error_id in error_ids],
+        )
+
+
+def unaudited_process_errors(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """All process errors not yet marked audited, oldest first."""
+    return conn.execute(
+        "SELECT * FROM process_errors WHERE audited = 0 ORDER BY id"
+    ).fetchall()
+
+
+def mark_process_error_audited(conn: sqlite3.Connection, error_id: int) -> None:
+    with conn:
+        conn.execute("UPDATE process_errors SET audited = 1 WHERE id = ?", (error_id,))
 
 
 @dataclass
