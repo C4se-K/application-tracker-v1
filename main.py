@@ -1,4 +1,4 @@
-"""Daemon: every ``loop_interval_minutes`` (config.json), sync Gmail and process new mail.
+"""Daemon: every ``loop_interval_seconds`` (config.json), sync Gmail and process new mail.
 
 Each cycle:
 1. ``sync.sync()`` fetches every message since the last successful run.
@@ -73,12 +73,12 @@ def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
-    interval = float(db.load_config()["loop_interval_minutes"]) * 60
+    interval = float(db.load_config()["loop_interval_seconds"])
     if interval <= 0:
-        raise ValueError("loop_interval_minutes must be positive")
+        raise ValueError("loop_interval_seconds must be positive")
 
     conn = db.connect()
-    log.info("Started; syncing every %g minute(s)", interval / 60)
+    log.info("Started; syncing every %g second(s)", interval)
     try:
         while True:
             started = time.monotonic()
