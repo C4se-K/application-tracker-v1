@@ -14,7 +14,7 @@ caller.
 
 Typical use from main.py::
 
-    import db, sync
+    from tracker import db, sync
 
     conn = db.connect()
     result = sync.sync(conn)
@@ -33,8 +33,8 @@ from dataclasses import dataclass
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-import db
-from login import get_credentials
+from . import db
+from .login import get_credentials
 
 USER_ID = "me"
 MAX_PAGE_SIZE = 500  # Gmail's limit for messages.list / history.list

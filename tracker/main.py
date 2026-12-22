@@ -13,7 +13,7 @@ Cycles start on a fixed schedule measured from when each cycle starts, so a
 cycle's own duration doesn't push the schedule back. If a cycle runs longer than
 the interval, the missed slots are skipped.
 
-Run with ``python main.py``; stop with Ctrl+C.
+Run from the repo root with ``python -m tracker.main``; stop with Ctrl+C.
 """
 
 from __future__ import annotations
@@ -24,9 +24,9 @@ import time
 from collections import deque
 from datetime import datetime, timedelta
 
-import db
-import sync
-from process import process
+from . import db
+from . import sync
+from .process import process
 
 log = logging.getLogger("application-tracker")
 
