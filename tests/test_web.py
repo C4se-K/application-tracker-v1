@@ -20,8 +20,8 @@ class WebTest(unittest.TestCase):
         self.path = Path(tmp.name) / "test.db"
         conn = db.connect(self.path)
         try:
-            db.record_success(conn, started_at=NOW, start_history_id=None,
-                              latest_history_id=1, mails_scraped=0, account_email="me@example.com")
+            self.run_ok = db.record_success(conn, started_at=NOW, start_history_id=None,
+                                            latest_history_id=1, mails_scraped=0, account_email="me@example.com")
             # Ticket A: two emails, newest log row is a user change.
             self.a = db.create_ticket(conn, company="Acme", title="Engineer", created_at=NOW - timedelta(days=10))
             for mid, days, subject in (("m1", 10, "Thanks for applying"), ("m2", 4, "Interview invite")):
@@ -56,7 +56,7 @@ class WebTest(unittest.TestCase):
         with self.client.get("/static/app.js") as response:
             script = response.get_data(as_text=True)
         # The detail view fills the update log and emails boxes inline.
-        for marker in ('"log-body"', '"emails-body"', "/log`", "/emails`"):
+        for marker in ('"log-body"', '"emails-body"', "/log`", "/emails`", "/handled`", '"/api/errors"'):
             self.assertIn(marker, script)
 
     def test_ticket_list(self):
@@ -113,7 +113,7 @@ class WebTest(unittest.TestCase):
 
     def test_sort_controls_in_ribbon_below_title(self):
         html = self.client.get("/").get_data(as_text=True)
-        title, ribbon, layout = (html.index(s) for s in ('class="topbar"', 'class="ribbon"', 'class="layout"'))
+        title, ribbon, layout = (html.index(s) for s in ('class="topbar"', 'class="ribbon"', 'class="layout'))
         self.assertLess(title, ribbon)
         self.assertLess(ribbon, layout)
         ribbon_html = html[ribbon:layout]
@@ -190,6 +190,105 @@ class WebTest(unittest.TestCase):
             keys = [o["key"] for o in self.get("/api/sorts")["options"]]
             self.assertEqual(keys, ["latest", "state", "created"])
 
+    def test_mark_handled(self):
+        conn = db.connect(self.path)
+        try:
+            c = db.create_ticket(conn, company="Initech", created_at=NOW - timedelta(days=3))
+            db.add_update(conn, ticket_id=c, state="action_needed", date=NOW - timedelta(days=3), cause="user")
+        finally:
+            conn.close()
+        url = f"/api/tickets/{c}/handled"
+
+        # Not JSON (e.g. a cross-site form post): refused, nothing logged.
+        self.assertEqual(self.client.post(url, data={"x": "1"}).status_code, 415)
+        self.assertEqual(len(self.get(f"/api/tickets/{c}/log")), 2)
+
+        response = self.client.post(url, json={})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"id": c, "state": "waiting"})
+        self.assertEqual(self.get(f"/api/tickets/{c}")["state"], "waiting")
+        newest = self.get(f"/api/tickets/{c}/log")[0]
+        self.assertEqual((newest["state"], newest["cause"]), ("waiting", "user"))
+
+        self.assertEqual(self.client.post(url, json={}).status_code, 409)  # already handled
+        self.assertEqual(self.client.post(f"/api/tickets/{self.a}/handled", json={}).status_code, 409)
+        self.assertEqual(self.client.post("/api/tickets/999/handled", json={}).status_code, 404)
+        self.assertEqual(len(self.get(f"/api/tickets/{c}/log")), 3)
+
+    def add_errors(self):
+        """A failed scrape run (oldest), a processing error for email m2, an audited one (newest)."""
+        conn = db.connect(self.path)
+        try:
+            with mock.patch("tracker.db._utc_now", return_value=NOW - timedelta(days=2)):
+                failed = db.record_failure(conn, started_at=NOW - timedelta(days=2),
+                                           error=ConnectionError("Gmail down"), start_history_id=1)
+            try:
+                raise ValueError("no company\nsecond line")
+            except ValueError as exc:
+                with mock.patch("tracker.db._utc_now", return_value=NOW - timedelta(hours=5)):
+                    linked = db.record_process_error(conn, message_id="m2", error=exc)
+            with mock.patch("tracker.db._utc_now", return_value=NOW - timedelta(hours=1)):
+                audited = db.record_process_error(conn, message_id="unknown", error="bad payload")
+            db.link_process_errors(conn, [linked], self.run_ok)
+            db.mark_process_error_audited(conn, audited)
+        finally:
+            conn.close()
+        return failed, linked, audited
+
+    def test_error_list(self):
+        self.assertEqual(self.get("/api/errors"), [])
+        failed, linked, audited = self.add_errors()
+        errors = self.get("/api/errors")
+        self.assertEqual([(e["kind"], e["id"]) for e in errors],
+                         [("process", audited), ("process", linked), ("scrape", failed)])  # newest first
+        self.assertEqual([e["audited"] for e in errors], [True, False, None])
+        self.assertEqual(errors[1]["error_type"], "ValueError")
+        self.assertEqual(errors[2]["error_message"], "Gmail down")
+
+    def test_process_error_detail(self):
+        _, linked, audited = self.add_errors()
+        e = self.get(f"/api/errors/process/{linked}")
+        self.assertEqual(e["message_id"], "m2")
+        self.assertIn("Traceback", e["traceback"])
+        self.assertFalse(e["audited"])
+        self.assertEqual(e["email"]["ticket_id"], self.a)
+        self.assertEqual(e["email"]["subject"], "Interview invite")
+        self.assertEqual(e["email"]["sender"], "Acme HR <hr@acme.example>")
+        self.assertEqual(e["scrape_run"], {"id": self.run_ok, "started_at_utc": NOW.isoformat(), "succeeded": True})
+        self.assertTrue(e["gmail_url"].endswith("#all/m2"))
+
+        other = self.get(f"/api/errors/process/{audited}")
+        self.assertTrue(other["audited"])
+        self.assertIsNone(other["email"])
+        self.assertIsNone(other["scrape_run"])
+        self.assertIsNone(other["traceback"])
+        self.assertEqual(self.client.get("/api/errors/process/999").status_code, 404)
+
+    def test_scrape_error_detail(self):
+        failed, _, _ = self.add_errors()
+        e = self.get(f"/api/errors/scrape/{failed}")
+        self.assertEqual((e["error_type"], e["error_message"]), ("ConnectionError", "Gmail down"))
+        self.assertFalse(e["succeeded"])
+        self.assertEqual(e["start_history_id"], 1)
+        self.assertEqual(e["process_error_count"], 0)
+        self.assertEqual(self.client.get(f"/api/errors/scrape/{self.run_ok}").status_code, 404)  # succeeded
+        self.assertEqual(self.client.get("/api/errors/scrape/999").status_code, 404)
+
+    def test_view_tabs_in_ribbon(self):
+        html = self.client.get("/").get_data(as_text=True)
+        ribbon_html = html[html.index('class="ribbon"'):html.index('class="layout')]
+        tabs = re.findall(r'data-view="(\w+)"', ribbon_html)
+        self.assertEqual(tabs, ["tickets", "errors", "review"])
+        self.assertLess(ribbon_html.index('id="sort"'), ribbon_html.index('data-view="tickets"'))  # right of sorting
+        for view in ("view-tickets", "view-errors", "view-review"):
+            self.assertIn(f'id="{view}"', html)
+        for list_id in ('id="error-list"', 'id="error-detail"'):
+            self.assertIn(list_id, html)
+        review = html[html.index('id="view-review"'):]
+        self.assertIn("under construction", review)
+        self.assertIn('class="list-pane"', review)
+        self.assertIn('class="detail-pane"', review)
+
     def test_gmail_url_without_account(self):
         self.assertEqual(web.gmail_url("abc", None), "https://mail.google.com/mail/u/0/#all/abc")
         self.assertIsNone(web.gmail_url(None, "me@example.com"))
@@ -203,6 +302,8 @@ class SeedDemoTest(unittest.TestCase):
             client = web.create_app(path).test_client()
             states = {t["state"] for t in client.get("/api/tickets").get_json()}
             self.assertEqual(states, {"waiting", "action_needed", "rejected"})
+            kinds = {(e["kind"], e["audited"]) for e in client.get("/api/errors").get_json()}
+            self.assertEqual(kinds, {("scrape", None), ("process", False), ("process", True)})
 
     def test_refuses_real_database(self):
         with tempfile.TemporaryDirectory() as tmp:

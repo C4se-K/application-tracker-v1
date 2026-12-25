@@ -94,9 +94,34 @@ def seed(path: Path, now: datetime | None = None) -> int:
         t = db.create_ticket(conn, created_at=ago(0, 3))
         db.add_update(conn, ticket_id=t, state="waiting", date=ago(0, 3), cause="user")
         n += 1
+
+        _seed_errors(conn, ago)
     finally:
         conn.close()
     return n
+
+
+def _raised(exc: Exception) -> Exception:
+    """Raise and catch ``exc`` so it carries a real traceback."""
+    try:
+        raise exc
+    except Exception as caught:
+        return caught
+
+
+def _seed_errors(conn, ago) -> None:
+    """Demo entries for the error log: one failed scrape, two processing errors."""
+    db.record_failure(conn, started_at=ago(5), error=_raised(ConnectionError("Gmail API unreachable (timed out)")),
+                      start_history_id=1000, account_email="me@example.com")
+    run = db.record_success(conn, started_at=ago(1), start_history_id=1000, latest_history_id=1042,
+                            mails_scraped=7, account_email="me@example.com")
+    unaudited = db.record_process_error(
+        conn, message_id="demo0000000006",
+        error=_raised(ValueError("could not find a company name in the message")))
+    audited = db.record_process_error(
+        conn, message_id="demo0000000099", error=_raised(KeyError("payload")))
+    db.link_process_errors(conn, [unaudited, audited], run)
+    db.mark_process_error_audited(conn, audited)
 
 
 def main() -> None:

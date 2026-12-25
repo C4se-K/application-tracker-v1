@@ -1,0 +1,39 @@
+{
+  "alert_phrases": [
+    "jobs you may be interested in",
+    "job alert",
+    "recommended jobs",
+    "new jobs for you",
+    "jobs matching"
+  ],
+  "platforms": [
+    "greenhouse.io",
+    "greenhouse-mail.io",
+    "lever.co",
+    "myworkday.com",
+    "ashbyhq.com",
+    "smartrecruiters.com",
+    "icims.com",
+    "jobvite.com",
+    "taleo.net"
+  ],
+  "strong_phrases": [
+    "thank you for applying",
+    "thanks for applying",
+    "your application",
+    "application received",
+    "received your application",
+    "move forward with other candidates",
+    "not moving forward",
+    "schedule an interview",
+    "online assessment",
+    "coding assessment"
+  ],
+  "weak_words": [
+    "interview",
+    "position",
+    "role",
+    "recruiter",
+    "hiring"
+  ]
+}

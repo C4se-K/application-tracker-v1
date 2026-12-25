@@ -12,13 +12,20 @@
     <span id="ticket-count" class="muted"></span>
   </header>
 
-  <div class="ribbon" role="toolbar" aria-label="Ticket list controls">
-    <label for="sort" class="muted">Sort by</label>
-    <select id="sort"></select>
-    <button type="button" id="sort-order" class="sort-order">↓ Descending</button>
+  <div class="ribbon" role="toolbar" aria-label="Page controls">
+    <div class="sort-controls">
+      <label for="sort" class="muted">Sort by</label>
+      <select id="sort"></select>
+      <button type="button" id="sort-order" class="sort-order">↓ Descending</button>
+    </div>
+    <div class="tabs" role="tablist" aria-label="Views">
+      <button type="button" class="tab" role="tab" data-view="tickets" aria-controls="view-tickets" aria-selected="true">Tickets</button>
+      <button type="button" class="tab" role="tab" data-view="errors" aria-controls="view-errors" aria-selected="false">Error log</button>
+      <button type="button" class="tab" role="tab" data-view="review" aria-controls="view-review" aria-selected="false">Manual review</button>
+    </div>
   </div>
 
-  <main class="layout">
+  <main id="view-tickets" class="layout view" role="tabpanel">
     <nav class="list-pane" aria-label="Tickets">
       <ul id="ticket-list" class="ticket-list"></ul>
       <p id="list-empty" class="empty" hidden>No tickets yet.</p>
@@ -26,6 +33,27 @@
 
     <section id="detail" class="detail-pane" aria-live="polite">
       <p class="empty">Select a ticket to see its details.</p>
+    </section>
+  </main>
+
+  <main id="view-errors" class="layout view" role="tabpanel" hidden>
+    <nav class="list-pane" aria-label="Errors">
+      <ul id="error-list" class="ticket-list"></ul>
+      <p id="error-list-empty" class="empty" hidden>No errors recorded.</p>
+    </nav>
+
+    <section id="error-detail" class="detail-pane" aria-live="polite">
+      <p class="empty">Select an error to see its details.</p>
+    </section>
+  </main>
+
+  <main id="view-review" class="layout view" role="tabpanel" hidden>
+    <nav class="list-pane" aria-label="Manual review">
+      <p class="empty">Manual review is under construction.</p>
+    </nav>
+
+    <section class="detail-pane">
+      <p class="empty">Nothing to review yet.</p>
     </section>
   </main>
 

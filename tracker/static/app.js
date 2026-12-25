@@ -181,7 +181,7 @@ async function loadTickets() {
       ),
     )));
     $("#list-empty").hidden = tickets.length > 0;
-    $("#ticket-count").textContent = `${tickets.length} ticket${tickets.length === 1 ? "" : "s"}`;
+    setCount("tickets", plural(tickets.length, "ticket"));
 
     if (selectedId !== null) {
       markSelected(selectedId); // re-sorted: keep the current selection
@@ -195,7 +195,7 @@ async function loadTickets() {
 }
 
 function markSelected(id) {
-  for (const button of document.querySelectorAll(".ticket-item")) {
+  for (const button of document.querySelectorAll("#ticket-list .ticket-item")) {
     button.setAttribute("aria-current", String(Number(button.dataset.id) === id));
   }
 }
@@ -215,6 +215,7 @@ async function selectTicket(id) {
       el("div", { class: "detail-head" },
         el("h2", { text: t.company || "Unknown company" }),
         badge(t.state),
+        t.state === "action_needed" ? handledButton(t.id) : null,
       ),
       el("p", { class: "detail-title", text: t.title || "Untitled role" }),
       el("dl", { class: "facts" },
@@ -239,6 +240,39 @@ async function selectTicket(id) {
   } catch (err) {
     pane.replaceChildren(el("p", { class: "empty error", text: `Could not load ticket (${err.message}).` }));
   }
+}
+
+// "Handled action": logs a user update back to waiting, then refreshes the views.
+function handledButton(id) {
+  const status = el("span", { class: "error handled-error" });
+  const button = el("button", {
+    type: "button",
+    class: "handled-btn",
+    text: "Handled action",
+    onclick: () => markHandled(id, button, status),
+  });
+  return el("div", { class: "handled" }, status, button);
+}
+
+async function markHandled(id, button, status) {
+  button.disabled = true;
+  button.textContent = "Saving…";
+  status.textContent = "";
+  try {
+    const response = await fetch(`/api/tickets/${id}/handled`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+  } catch (err) {
+    button.disabled = false;
+    button.textContent = "Handled action";
+    status.textContent = `Could not save (${err.message}).`;
+    return;
+  }
+  loadTickets();
+  if (selectedId === id) selectTicket(id);
 }
 
 function box(title, count, bodyId) {
@@ -309,6 +343,176 @@ async function loadEmails(id) {
   const body = $("#emails-body");
   if (selectedId === id && body) body.replaceChildren(...content);
 }
+
+// ---- tabs ----------------------------------------------------------------------
+// Three views share the ribbon: tickets, the error log and manual review. The
+// sort controls only apply to tickets, so they are hidden on the other tabs.
+
+const VIEWS = ["tickets", "errors", "review"];
+const VIEW_STORAGE_KEY = "tracker.view";
+const counts = { tickets: "", errors: "", review: "" }; // topbar text per view
+let currentView = "tickets";
+
+function plural(n, word) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+function setCount(view, text) {
+  counts[view] = text;
+  if (view === currentView) $("#ticket-count").textContent = text;
+}
+
+function showView(view) {
+  if (!VIEWS.includes(view)) view = "tickets";
+  currentView = view;
+  for (const name of VIEWS) $(`#view-${name}`).hidden = name !== view;
+  for (const tab of document.querySelectorAll(".tab")) {
+    tab.setAttribute("aria-selected", String(tab.dataset.view === view));
+  }
+  $(".sort-controls").hidden = view !== "tickets";
+  $("#ticket-count").textContent = counts[view];
+  store.set(VIEW_STORAGE_KEY, view);
+  if (view === "errors") loadErrors();
+}
+
+for (const tab of document.querySelectorAll(".tab")) {
+  tab.addEventListener("click", () => showView(tab.dataset.view));
+}
+
+// ---- error log -----------------------------------------------------------------
+
+const KIND_LABELS = { process: "Email processing", scrape: "Scrape run" };
+let selectedError = null; // "kind-id"
+
+const errorKey = (kind, id) => `${kind}-${id}`;
+const firstLine = (text) => (text || "").split("\n")[0];
+
+function kindBadge(kind) {
+  return el("span", { class: "badge kind", text: KIND_LABELS[kind] || kind });
+}
+
+function auditBadge(audited) {
+  if (audited === null || audited === undefined) return null;
+  return el("span", { class: `badge ${audited ? "audited" : "unaudited"}`, text: audited ? "Audited" : "Not audited" });
+}
+
+async function loadErrors() {
+  const list = $("#error-list");
+  try {
+    const errors = await api("/api/errors");
+    list.replaceChildren(...errors.map((e) => el("li", {},
+      el("button", {
+        type: "button",
+        class: `ticket-item ${e.audited ? "state-audited" : "state-error"}`,
+        "data-key": errorKey(e.kind, e.id),
+        title: e.error_message || "",
+        onclick: () => selectError(e.kind, e.id),
+      },
+        el("div", { class: "row" },
+          el("span", { class: "company", text: e.error_type || "Error" }),
+          kindBadge(e.kind),
+        ),
+        el("span", { class: "title", text: `${formatDate(e.date_utc)} · ${firstLine(e.error_message)}` }),
+      ),
+    )));
+    $("#error-list-empty").hidden = errors.length > 0;
+    setCount("errors", plural(errors.length, "error"));
+    if (selectedError) markSelectedError(selectedError);
+  } catch (err) {
+    list.replaceChildren(el("li", { class: "empty error", text: `Could not load errors (${err.message}).` }));
+  }
+}
+
+function markSelectedError(key) {
+  for (const button of document.querySelectorAll("#error-list .ticket-item")) {
+    button.setAttribute("aria-current", String(button.dataset.key === key));
+  }
+}
+
+function fact(label, value) {
+  return [el("dt", { text: label }), el("dd", {}, value ?? "—")];
+}
+
+function textBox(title, text) {
+  return el("section", { class: "box" },
+    el("header", { class: "box-head" }, el("h3", { text: title })),
+    el("div", { class: "box-body" }, el("pre", { class: "code", text: text })),
+  );
+}
+
+function openTicket(id) {
+  showView("tickets");
+  selectTicket(id);
+}
+
+function processFacts(e) {
+  const email = e.email;
+  return [
+    ...fact("Kind", KIND_LABELS.process),
+    ...fact("Status", auditBadge(e.audited)),
+    ...fact("Occurred", formatDate(e.occurred_at_utc)),
+    ...fact("Error type", e.error_type || "—"),
+    ...fact("Message id", e.message_id),
+    ...fact("Email", email
+      ? el("span", {}, email.subject || "(no subject)", " ", gmailLink(e.gmail_url))
+      : el("span", {}, "Not stored ", gmailLink(e.gmail_url))),
+    ...fact("Sender", email ? email.sender || "—" : "—"),
+    ...fact("Email date", email ? formatDate(email.date_utc) : "—"),
+    ...fact("Ticket", email && email.ticket_id !== null
+      ? el("button", { type: "button", class: "link-btn", text: `Open ticket #${email.ticket_id}`, onclick: () => openTicket(email.ticket_id) })
+      : "—"),
+    ...fact("Scrape run", e.scrape_run
+      ? `#${e.scrape_run.id} · ${formatDate(e.scrape_run.started_at_utc)}${e.scrape_run.succeeded ? "" : " (failed)"}`
+      : "—"),
+  ];
+}
+
+function scrapeFacts(e) {
+  return [
+    ...fact("Kind", KIND_LABELS.scrape),
+    ...fact("Run", `#${e.id}`),
+    ...fact("Started", formatDate(e.started_at_utc)),
+    ...fact("Finished", formatDate(e.finished_at_utc)),
+    ...fact("Duration", `${(e.duration_ms / 1000).toFixed(1)} s`),
+    ...fact("Error type", e.error_type || "—"),
+    ...fact("Account", e.account_email || "—"),
+    ...fact("Start history id", e.start_history_id === null ? "—" : String(e.start_history_id)),
+    ...fact("Latest history id", e.latest_history_id === null ? "—" : String(e.latest_history_id)),
+    ...fact("Mails scraped", String(e.mails_scraped)),
+    ...fact("Processing errors", String(e.process_error_count)),
+  ];
+}
+
+async function selectError(kind, id) {
+  const key = errorKey(kind, id);
+  selectedError = key;
+  markSelectedError(key);
+  const pane = $("#error-detail");
+  try {
+    const e = await api(`/api/errors/${kind}/${id}`);
+    if (selectedError !== key) return; // a different error was clicked meanwhile
+    pane.replaceChildren(
+      el("div", { class: "detail-head" },
+        el("h2", { text: e.error_type || "Error" }),
+        kindBadge(kind),
+        auditBadge(kind === "process" ? e.audited : null),
+      ),
+      el("p", { class: "detail-title", text: firstLine(e.error_message) }),
+      el("dl", { class: "facts" }, ...(kind === "process" ? processFacts(e) : scrapeFacts(e))),
+      el("div", { class: "error-boxes" },
+        textBox("Error message", e.error_message || "(empty)"),
+        kind === "process" ? textBox("Traceback", e.traceback || "No traceback recorded.") : null,
+      ),
+    );
+  } catch (err) {
+    pane.replaceChildren(el("p", { class: "empty error", text: `Could not load error (${err.message}).` }));
+  }
+}
+
+// ---- start -----------------------------------------------------------------------
+
+// A #ticket-N link opens the tickets view; otherwise restore the last tab.
+showView(/^#ticket-\d+$/.test(location.hash) ? "tickets" : store.get(VIEW_STORAGE_KEY) || "tickets");
 
 // Sorting never blocks the list: tickets load even if loadSorts fails.
 loadSorts().catch(() => {}).finally(loadTickets);

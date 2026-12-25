@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest import mock
 
-from tracker.process import Category, check, html_to_text, parse_message, process
+from tracker.process import Category, CheckResult, check, html_to_text, parse_message, process
 
 
 def _b64(text: str, charset: str = "utf-8") -> str:
@@ -151,31 +151,46 @@ class ProcessRoutingTest(unittest.TestCase):
     def setUp(self):
         self.message = _message(parts=[_part("text/plain", "Thanks for applying")])
 
-    def test_check_placeholder_returns_job_related(self):
-        category = check(parse_message(self.message))
-        self.assertIs(category, Category.JOB_RELATED)
-        self.assertEqual(category, "job_related")
+    def test_check_returns_result_and_reason(self):
+        result = check(parse_message(self.message))
+        self.assertIs(result.category, Category.JOB_RELATED)
+        self.assertEqual(result.category, "job_related")
+        self.assertEqual(result.rule, 3)
+        self.assertEqual(result.reason, "application phrase 'thanks for applying' in body")
 
-    def test_job_related_calls_update_ticket_and_logs_branch(self):
+    def test_job_related_calls_update_ticket_and_logs_reason(self):
         with mock.patch("tracker.process.update_ticket") as update_ticket, \
              self.assertLogs("application-tracker", level="INFO") as logs:
             process(self.message)
         update_ticket.assert_called_once()
         [email] = update_ticket.call_args.args
         self.assertEqual(email.message_id, "msg1")
-        self.assertEqual(logs.output, ["INFO:application-tracker:Message msg1: job_related"])
+        self.assertEqual(logs.output, [
+            "INFO:application-tracker:Message msg1: job_related "
+            "(rule 3: application phrase 'thanks for applying' in body)"
+        ])
 
-    def test_other_branches_do_not_call_update_ticket(self):
-        for category in (Category.NOT_JOB_RELATED, Category.UNSURE):
-            with self.subTest(category=category.value), \
-                 mock.patch("tracker.process.check", return_value=category), \
-                 mock.patch("tracker.process.update_ticket") as update_ticket, \
-                 self.assertLogs("application-tracker", level="INFO") as logs:
-                process(self.message)
-                update_ticket.assert_not_called()
-                self.assertEqual(
-                    logs.output, [f"INFO:application-tracker:Message msg1: {category.value}"]
-                )
+    def test_unsure_is_routed_like_job_related(self):
+        result = CheckResult(Category.UNSURE, 4, "job word 'role' in body")
+        with mock.patch("tracker.process.check", return_value=result), \
+             mock.patch("tracker.process.update_ticket") as update_ticket, \
+             self.assertLogs("application-tracker", level="INFO") as logs:
+            process(self.message)
+        update_ticket.assert_called_once()
+        self.assertEqual(logs.output, [
+            "INFO:application-tracker:Message msg1: unsure (rule 4: job word 'role' in body)"
+        ])
+
+    def test_not_job_related_does_not_call_update_ticket(self):
+        result = CheckResult(Category.NOT_JOB_RELATED, 5, "no rule matched")
+        with mock.patch("tracker.process.check", return_value=result), \
+             mock.patch("tracker.process.update_ticket") as update_ticket, \
+             self.assertLogs("application-tracker", level="INFO") as logs:
+            process(self.message)
+        update_ticket.assert_not_called()
+        self.assertEqual(logs.output, [
+            "INFO:application-tracker:Message msg1: not_job_related (rule 5: no rule matched)"
+        ])
 
 
 if __name__ == "__main__":
