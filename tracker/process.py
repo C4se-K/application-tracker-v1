@@ -7,25 +7,41 @@ logged by main.py in the ``process_errors`` table; the rest of the batch continu
 Pipeline:
 1. ``parse_message()`` flattens Gmail's nested payload/parts structure into a
    ``ParsedEmail`` with plain-text values.
-2. ``check()`` classifies it as job_related, not_job_related or unsure (placeholder).
-3. job_related emails go to ``update_ticket()`` (placeholder); the other two
-   outcomes do nothing yet. The message id and branch are logged.
+2. ``check()`` classifies it as job_related, not_job_related or unsure using the
+   phrase/domain lists in rules.json (repo root). The first matching rule wins:
+
+   1. job alert / newsletter phrase  -> not_job_related
+      (subject, sender name, Reply-To name and List-Id only; never the body)
+   2. sender is a hiring platform     -> job_related
+   3. strong application phrase       -> job_related
+   4. weak job word                   -> unsure
+   5. nothing matched                 -> not_job_related
+
+3. job_related and unsure emails go to ``update_ticket()`` (placeholder);
+   not_job_related emails are skipped. The message id, outcome and reason are logged.
 """
 
 from __future__ import annotations
 
 import base64
+import functools
+import json
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.header import decode_header, make_header
 from email.message import Message
-from email.utils import parseaddr
+from email.utils import getaddresses, parseaddr
 from enum import Enum
 from html.parser import HTMLParser
+from pathlib import Path
+
+from .db import PROJECT_ROOT
 
 log = logging.getLogger("application-tracker")  # same logger as main.py
+
+RULES_PATH = PROJECT_ROOT / "rules.json"
 
 
 @dataclass
@@ -43,6 +59,10 @@ class ParsedEmail:
     auto_submitted: str | None  # Auto-Submitted header (e.g. "auto-generated")
     body: str  # plain text ("" if the email has no text at all)
     body_source: str  # "plain", "html" or "none": where ``body`` came from
+    # Extra material for check(); defaults keep hand-built instances working.
+    headers: dict[str, str] = field(default_factory=dict)  # every header, lower-cased names
+    html_body: str = ""  # the HTML part(s) as text, even when ``body`` came from text/plain
+    snippet: str = ""  # Gmail's snippet
 
 
 # --- headers -----------------------------------------------------------------
@@ -201,19 +221,20 @@ def html_to_text(html: str) -> str:
     return _clean_whitespace(parser.text())
 
 
-def _extract_body(payload: dict) -> tuple[str, str]:
+def _extract_body(payload: dict) -> tuple[str, str, str]:
+    """(body, body source, text of the HTML parts)."""
     plain: list[str] = []
     html: list[str] = []
     _collect_text_parts(payload, plain, html)
+    html_text = html_to_text("\n".join(html)) if html else ""
     plain_text = _clean_whitespace("\n\n".join(plain))
     if plain_text and _LOOKS_LIKE_HTML.search(plain_text):
         plain_text = html_to_text(plain_text)
     if plain_text:
-        return plain_text, "plain"
-    html_text = html_to_text("\n".join(html)) if html else ""
+        return plain_text, "plain", html_text
     if html_text:
-        return html_text, "html"
-    return "", "none"
+        return html_text, "html", html_text
+    return "", "none", ""
 
 
 # --- public ------------------------------------------------------------------
@@ -224,7 +245,7 @@ def parse_message(message: dict) -> ParsedEmail:
     headers = _headers(payload)
 
     raw_name, address = parseaddr(headers.get("from", ""))
-    body, body_source = _extract_body(payload)
+    body, body_source, html_body = _extract_body(payload)
     message_id_header = headers.get("message-id")
     auto_submitted = headers.get("auto-submitted")
 
@@ -240,6 +261,9 @@ def parse_message(message: dict) -> ParsedEmail:
         auto_submitted=auto_submitted.strip() if auto_submitted else None,
         body=body,
         body_source=body_source,
+        headers=headers,
+        html_body=html_body,
+        snippet=message.get("snippet", ""),
     )
 
 
@@ -251,10 +275,159 @@ class Category(str, Enum):
     UNSURE = "unsure"
 
 
-def check(email: ParsedEmail) -> Category:
-    """Classify an email. Placeholder: always job_related."""
-    # TODO: real classification.
-    return Category.JOB_RELATED
+@dataclass(frozen=True)
+class CheckResult:
+    """What ``check()`` decided, which rule (1-5) decided it, and why."""
+
+    category: Category
+    rule: int
+    reason: str
+
+
+# --- rules -------------------------------------------------------------------
+
+RULE_KEYS = ("alert_phrases", "platforms", "strong_phrases", "weak_words")
+
+
+@functools.lru_cache(maxsize=None)
+def load_rules(path: Path = RULES_PATH) -> dict[str, tuple[str, ...]]:
+    """The phrase and domain lists from rules.json, lower-cased. Cached per path."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    return {
+        key: tuple(_normalise(str(item)) for item in data.get(key, []) if str(item).strip())
+        for key in RULE_KEYS
+    }
+
+
+_QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'})
+
+
+def _normalise(text: str) -> str:
+    """Lower-case, straight quotes, every run of whitespace (line breaks too) -> one space."""
+    return re.sub(r"\s+", " ", text.translate(_QUOTES).lower()).strip()
+
+
+@functools.lru_cache(maxsize=None)
+def _phrase_pattern(phrase: str) -> re.Pattern[str]:
+    """Whole-word match, plural allowed: "role" matches "roles" but not "control"."""
+    words = phrase.split()
+    return re.compile(r"(?<!\w)" + r"\s+".join(map(re.escape, words)) + r"(?:s|es)?(?!\w)")
+
+
+def _find_phrase(phrases: tuple[str, ...], fields: list[tuple[str, str]]) -> tuple[str, str] | None:
+    """First (phrase, field name) where a phrase appears in a field, else None."""
+    for name, text in fields:
+        text = _normalise(text)
+        if not text:
+            continue
+        for phrase in phrases:
+            if _phrase_pattern(phrase).search(text):
+                return phrase, name
+    return None
+
+
+def _decoded_addresses(value: str) -> list[tuple[str, str]]:
+    """(display name, lower-cased address) pairs from an address header."""
+    return [
+        (_decode_header_value(name).strip(), addr.strip().lower())
+        for name, addr in getaddresses([value])
+        if name or addr
+    ]
+
+
+def _content_fields(email: ParsedEmail) -> list[tuple[str, str]]:
+    """The text a person reads: subject, body, HTML version, Gmail snippet."""
+    fields = [("subject", email.subject), ("body", email.body)]
+    if email.html_body and email.html_body != email.body:
+        fields.append(("HTML body", email.html_body))
+    fields.append(("snippet", email.snippet))
+    return fields
+
+
+def _alert_fields(email: ParsedEmail) -> list[tuple[str, str]]:
+    """Where alert mail announces itself: subject and sender-side headers, never the body.
+
+    Real application mail often has a "sign up for job alerts" footer, so the body,
+    HTML body and snippet are not searched for alert phrases.
+    """
+    reply_to_names = " ".join(
+        name for name, _ in _decoded_addresses(email.headers.get("reply-to", ""))
+    )
+    return [
+        ("subject", email.subject),
+        ("sender name", email.sender_name),
+        ("Reply-To name", reply_to_names),
+        ("List-Id", _decode_header_value(email.headers.get("list-id", ""))),
+    ]
+
+
+_HOST = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"
+_HOST_AFTER_AT = re.compile(r"@(" + _HOST + r")")
+_HOST_IN_URL = re.compile(r"[a-z][a-z0-9+.-]*://(?:[^/@\s>]*@)?(" + _HOST + r")")
+_HOST_IN_ANGLES = re.compile(r"<(" + _HOST + r")>")
+
+
+def _sender_domains(email: ParsedEmail) -> list[tuple[str, str]]:
+    """(domain, header) pairs for every header that says who sent the mail."""
+    domains: list[tuple[str, str]] = []
+    if "@" in email.sender_address:
+        domains.append((email.sender_address.rsplit("@", 1)[1], "From"))
+    for header, label in (("reply-to", "Reply-To"), ("sender", "Sender"), ("return-path", "Return-Path")):
+        for _, addr in _decoded_addresses(email.headers.get(header, "")):
+            if "@" in addr:
+                domains.append((addr.rsplit("@", 1)[1], label))
+    message_id = (email.message_id_header or "").lower()
+    domains += [(host, "Message-ID") for host in _HOST_AFTER_AT.findall(message_id)]
+    list_id = email.headers.get("list-id", "").lower()
+    domains += [(host, "List-Id") for host in _HOST_IN_ANGLES.findall(list_id)]
+    unsubscribe = email.headers.get("list-unsubscribe", "").lower()
+    domains += [(host, "List-Unsubscribe") for host in _HOST_AFTER_AT.findall(unsubscribe)]
+    domains += [(host, "List-Unsubscribe") for host in _HOST_IN_URL.findall(unsubscribe)]
+    return [(domain.strip(".>"), label) for domain, label in domains]
+
+
+def _domain_is(domain: str, platform: str) -> bool:
+    """Exact domain or a subdomain of it (boards.greenhouse.io yes, notgreenhouse.io no)."""
+    return domain == platform or domain.endswith("." + platform)
+
+
+# --- classification ----------------------------------------------------------
+
+def check(email: ParsedEmail, rules: dict[str, tuple[str, ...]] | None = None) -> CheckResult:
+    """Classify an email with the rules.json lists. The first matching rule wins."""
+    if rules is None:
+        rules = load_rules()
+
+    # 1. Job alert or newsletter phrase -> not_job_related
+    hit = _find_phrase(rules["alert_phrases"], _alert_fields(email))
+    if hit:
+        phrase, where = hit
+        return CheckResult(Category.NOT_JOB_RELATED, 1, f"job alert phrase {phrase!r} in {where}")
+
+    # 2. Sender is a hiring platform -> job_related
+    for domain, where in _sender_domains(email):
+        for platform in rules["platforms"]:
+            if _domain_is(domain, platform):
+                return CheckResult(
+                    Category.JOB_RELATED, 2,
+                    f"sender domain {domain!r} ({where}) is hiring platform {platform!r}",
+                )
+
+    # 3. Strong application phrase -> job_related
+    hit = _find_phrase(rules["strong_phrases"], _content_fields(email))
+    if hit:
+        phrase, where = hit
+        return CheckResult(Category.JOB_RELATED, 3, f"application phrase {phrase!r} in {where}")
+
+    # 4. Weak job word -> unsure
+    hit = _find_phrase(rules["weak_words"], _content_fields(email))
+    if hit:
+        word, where = hit
+        return CheckResult(Category.UNSURE, 4, f"job word {word!r} in {where}")
+
+    # 5. Nothing matched -> not_job_related
+    return CheckResult(Category.NOT_JOB_RELATED, 5, "no rule matched")
 
 
 def update_ticket(email: ParsedEmail) -> None:
@@ -265,11 +438,11 @@ def update_ticket(email: ParsedEmail) -> None:
 def process(message: dict) -> None:
     """Parse a Gmail message, classify it, and route it."""
     email = parse_message(message)
-    category = check(email)
-    log.info("Message %s: %s", email.message_id, category.value)
-    if category is Category.JOB_RELATED:
+    result = check(email)
+    log.info(
+        "Message %s: %s (rule %d: %s)",
+        email.message_id, result.category.value, result.rule, result.reason,
+    )
+    # For now unsure is handled like job_related.
+    if result.category in (Category.JOB_RELATED, Category.UNSURE):
         update_ticket(email)
-    elif category is Category.NOT_JOB_RELATED:
-        ...  # TODO
-    else:  # Category.UNSURE
-        ...  # TODO
