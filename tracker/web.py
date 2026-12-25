@@ -13,13 +13,77 @@ from __future__ import annotations
 
 import argparse
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from flask import Flask, abort, g, jsonify, render_template
+from flask import Flask, abort, g, jsonify, render_template, request, url_for
 
 from . import db
+
+
+# --- sorting -----------------------------------------------------------------
+# To add a sort, add one entry to SORTS: /api/sorts, the dropdown and the
+# direction toggle pick it up.
+#
+# ``order_by`` is a fixed ORDER BY clause over the ticket_status view. Its
+# ``{dir}`` placeholders are what the toggle flips: they become ASC or DESC,
+# and every other part (e.g. "no-updates last", tie-breakers) stays fixed.
+# Request input only selects a key and "asc"/"desc"; it never becomes SQL.
+
+ORDERS = ("asc", "desc")
+
+# Workflow order for the "state" sort: what needs me first, settled last.
+STATE_ORDER = (db.TicketState.ACTION_NEEDED, db.TicketState.WAITING, db.TicketState.REJECTED)
+_STATE_RANK = "CASE current_state {} ELSE {} END".format(
+    " ".join(f"WHEN '{s.value}' THEN {i}" for i, s in enumerate(STATE_ORDER)), len(STATE_ORDER)
+)
+_LAST_UPDATED = "COALESCE(last_updated_utc, first_created_utc)"
+
+
+@dataclass(frozen=True)
+class SortOption:
+    label: str  # shown in the sort dropdown
+    order_by: str  # ORDER BY clause with {dir} where the toggle applies
+    default_order: str  # "asc" or "desc"
+    asc_label: str  # toggle text for each direction
+    desc_label: str
+
+
+SORTS: dict[str, SortOption] = {
+    "latest": SortOption(
+        "Latest updated",
+        f"{_LAST_UPDATED} {{dir}}, id {{dir}}",
+        default_order="desc",
+        asc_label="Oldest first",
+        desc_label="Newest first",
+    ),
+    "state": SortOption(
+        "State",
+        # Tickets with no updates stay last either way; ties: most recently updated first.
+        f"current_state IS NULL, {_STATE_RANK} {{dir}}, {_LAST_UPDATED} DESC, id DESC",
+        default_order="asc",
+        asc_label="Action needed first",
+        desc_label="Rejected first",
+    ),
+}
+DEFAULT_SORT = "latest"
+
+
+def sort_tickets_sql(key: str, order: str | None = None) -> str:
+    """ORDER BY clause for a sort key and direction ("asc"/"desc"; None = the sort's default).
+
+    Raises ValueError for an unknown key or direction.
+    """
+    try:
+        option = SORTS[key]
+    except KeyError:
+        raise ValueError(f"unknown sort {key!r}; allowed: {', '.join(SORTS)}") from None
+    order = order or option.default_order
+    if order not in ORDERS:
+        raise ValueError(f"unknown order {order!r}; allowed: {', '.join(ORDERS)}")
+    return option.order_by.format(dir=order.upper())
 
 
 def gmail_url(message_id: str | None, account_email: str | None) -> str | None:
@@ -39,6 +103,16 @@ def age_days(first_created_utc: str, now: datetime | None = None) -> int:
 
 def create_app(db_path: Path | str | None = None) -> Flask:
     app = Flask(__name__)
+    # Pick up template edits without a restart, so a new app.js is never served
+    # alongside a stale cached page.
+    app.config["TEMPLATES_AUTO_RELOAD"] = True
+
+    @app.template_global()
+    def static_url(filename: str) -> str:
+        """Static URL with the file's mtime, so browsers fetch edited JS/CSS."""
+        path = Path(app.static_folder) / filename
+        version = int(path.stat().st_mtime) if path.exists() else 0
+        return url_for("static", filename=filename, v=version)
 
     def conn() -> sqlite3.Connection:
         if "conn" not in g:
@@ -83,11 +157,33 @@ def create_app(db_path: Path | str | None = None) -> Flask:
     def index():
         return render_template("index.html")
 
+    @app.get("/api/sorts")
+    def sorts():
+        return jsonify({
+            "default": DEFAULT_SORT,
+            "options": [
+                {
+                    "key": key,
+                    "label": option.label,
+                    "default_order": option.default_order,
+                    "asc_label": option.asc_label,
+                    "desc_label": option.desc_label,
+                }
+                for key, option in SORTS.items()
+            ],
+        })
+
     @app.get("/api/tickets")
     def tickets():
+        key = request.args.get("sort") or DEFAULT_SORT
+        order = request.args.get("order") or None
+        if key not in SORTS:
+            return jsonify({"error": "unknown sort", "allowed": list(SORTS)}), 400
+        if order is not None and order not in ORDERS:
+            return jsonify({"error": "unknown order", "allowed": list(ORDERS)}), 400
+        order_by = sort_tickets_sql(key, order)
         rows = conn().execute(
-            "SELECT id, company, title, current_state FROM ticket_status "
-            "ORDER BY COALESCE(last_updated_utc, first_created_utc) DESC, id DESC"
+            f"SELECT id, company, title, current_state FROM ticket_status ORDER BY {order_by}"
         ).fetchall()
         return jsonify([
             {"id": r["id"], "company": r["company"], "title": r["title"], "state": r["current_state"]}
@@ -127,28 +223,19 @@ def create_app(db_path: Path | str | None = None) -> Flask:
             "ORDER BY date_utc ASC, rowid ASC LIMIT 1",
             (ticket_id,),
         ).fetchone()
-        entries = [{
-            "kind": "created",
-            "date_utc": t["first_created_utc"],
-            "state": None,
-            "cause": "email" if first_email else None,
-            "message_id": first_email["message_id"] if first_email else None,
-            "sender": _sender(first_email) if first_email else None,
-            "subject": first_email["subject"] if first_email else None,
-            "gmail_url": gmail_url(first_email["message_id"], account_email()) if first_email else None,
-        }]
+        # Newest first; the ticket's creation is always the last (oldest) entry.
         rows = c.execute(
             """
             SELECT l.date_utc, l.state, l.cause, l.message_id,
                    e.sender_name, e.sender_address, e.subject
             FROM update_log l LEFT JOIN emails e ON e.message_id = l.message_id
             WHERE l.ticket_id = ?
-            ORDER BY l.date_utc ASC, l.id ASC
+            ORDER BY l.date_utc DESC, l.id DESC
             """,
             (ticket_id,),
         ).fetchall()
-        for r in rows:
-            entries.append({
+        entries = [
+            {
                 "kind": "update",
                 "date_utc": r["date_utc"],
                 "state": r["state"],
@@ -157,7 +244,19 @@ def create_app(db_path: Path | str | None = None) -> Flask:
                 "sender": _sender(r) if r["message_id"] else None,
                 "subject": r["subject"],
                 "gmail_url": gmail_url(r["message_id"], account_email()),
-            })
+            }
+            for r in rows
+        ]
+        entries.append({
+            "kind": "created",
+            "date_utc": t["first_created_utc"],
+            "state": None,
+            "cause": "email" if first_email else None,
+            "message_id": first_email["message_id"] if first_email else None,
+            "sender": _sender(first_email) if first_email else None,
+            "subject": first_email["subject"] if first_email else None,
+            "gmail_url": gmail_url(first_email["message_id"], account_email()) if first_email else None,
+        })
         return jsonify(entries)
 
     @app.get("/api/tickets/<int:ticket_id>/emails")

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Application tracker</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <h1>Application tracker</h1>
+    <span id="ticket-count" class="muted"></span>
+  </header>
+
+  <main class="layout">
+    <nav class="list-pane" aria-label="Tickets">
+      <ul id="ticket-list" class="ticket-list"></ul>
+      <p id="list-empty" class="empty" hidden>No tickets yet.</p>
+    </nav>
+
+    <section id="detail" class="detail-pane" aria-live="polite">
+      <p class="empty">Select a ticket to see its details.</p>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
