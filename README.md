@@ -4,8 +4,6 @@ A local daemon that reads your Gmail and turns job-application emails into track
 
 A confirmation email creates a ticket, later emails in the same thread update it, and a local dashboard shows which applications need a reply. Gmail access is read-only, and everything stays on your machine.
 
-More detail on the rules, data model and decisions: [docs/DESIGN.md](docs/DESIGN.md).
-
 ## How it works
 
 ```mermaid
@@ -32,6 +30,8 @@ flowchart LR
 - **One bad email doesn't block the run.** It's logged with its traceback and the batch continues.
 - **State is derived, not overwritten.** A ticket's state is the newest row of an append-only update log.
 - **Rules first, leaning toward "yes".** A junk ticket is visible; a missed email is gone. The per-sender rules came from testing on a real inbox, where most noise turned out to be Handshake and LinkedIn job ads.
+
+More detail on the rules, data model and decisions: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Accuracy
 
