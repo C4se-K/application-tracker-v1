@@ -38,6 +38,9 @@ from .login import get_credentials
 
 USER_ID = "me"
 MAX_PAGE_SIZE = 500  # Gmail's limit for messages.list / history.list
+# Retries for rate-limit (403 rateLimitExceeded, 429) and 5xx errors; the Google client
+# backs off exponentially (~1, 2, 4 ... 64 s), enough to outlast the per-minute quota.
+NUM_RETRIES = 7
 
 
 @dataclass
@@ -134,7 +137,7 @@ def _fetch_full(service, message_ids: list[str]) -> list[dict]:
                 service.users()
                 .messages()
                 .get(userId=USER_ID, id=message_id, format="full")
-                .execute()
+                .execute(num_retries=NUM_RETRIES)
             )
         except HttpError as exc:
             if _status(exc) == 404:  # deleted between listing and fetching

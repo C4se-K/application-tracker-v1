@@ -14,10 +14,14 @@ cycle's own duration doesn't push the schedule back. If a cycle runs longer than
 the interval, the missed slots are skipped.
 
 Run from the repo root with ``python -m tracker.main``; stop with Ctrl+C.
+
+    python -m tracker.main                      # loop forever, database from config.json
+    python -m tracker.main --db test.db --once  # one cycle against another database file
 """
 
 from __future__ import annotations
 
+import argparse
 import logging
 import sqlite3
 import time
@@ -47,7 +51,7 @@ def run_cycle(conn: sqlite3.Connection) -> None:
             message = queue.popleft()
             message_id = message.get("id", "<unknown>")
             try:
-                process(message)
+                process(message, conn=conn)
             except Exception as exc:
                 log.exception("process() failed for message %s", message_id)
                 error_ids.append(
@@ -69,7 +73,12 @@ def seconds_until_next_cycle(interval: float, elapsed: float) -> float:
     return interval - (elapsed % interval)
 
 
-def main() -> None:
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sync Gmail and process new mail.")
+    parser.add_argument("--db", help="database file (default: db_path from config.json)")
+    parser.add_argument("--once", action="store_true", help="run one cycle and exit")
+    args = parser.parse_args()
+
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
@@ -77,7 +86,17 @@ def main() -> None:
     if interval <= 0:
         raise ValueError("loop_interval_seconds must be positive")
 
-    conn = db.connect()
+    conn = db.connect(args.db)
+    if args.once:
+        try:
+            run_cycle(conn)
+        except Exception:
+            log.exception("Sync failed")
+            return 1
+        finally:
+            conn.close()
+        return 0
+
     log.info("Started; syncing every %g second(s)", interval)
     try:
         while True:
@@ -95,7 +114,8 @@ def main() -> None:
         log.info("Stopping")
     finally:
         conn.close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

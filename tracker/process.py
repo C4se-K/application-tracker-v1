@@ -17,7 +17,8 @@ Pipeline:
    4. weak job word                   -> unsure
    5. nothing matched                 -> not_job_related
 
-3. job_related and unsure emails go to ``update_ticket()`` (placeholder);
+3. job_related and unsure emails go to ``update_ticket()``, which stores them on a
+   ticket (one per Gmail thread);
    not_job_related emails are skipped. The message id, outcome and reason are logged.
 """
 
@@ -28,6 +29,7 @@ import functools
 import json
 import logging
 import re
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.header import decode_header, make_header
@@ -37,6 +39,7 @@ from enum import Enum
 from html.parser import HTMLParser
 from pathlib import Path
 
+from . import db
 from .db import PROJECT_ROOT
 
 log = logging.getLogger("application-tracker")  # same logger as main.py
@@ -430,19 +433,70 @@ def check(email: ParsedEmail, rules: dict[str, tuple[str, ...]] | None = None) -
     return CheckResult(Category.NOT_JOB_RELATED, 5, "no rule matched")
 
 
-def update_ticket(email: ParsedEmail) -> None:
-    """Create or update the application ticket for a job-related email. Placeholder."""
-    # TODO: implement.
+# Phrases (searched like rule 3) that set a ticket's state; anything else is "waiting".
+_REJECTED_PHRASES = ("move forward with other candidates", "not moving forward")
+_ACTION_PHRASES = ("schedule an interview", "online assessment", "coding assessment")
 
 
-def process(message: dict) -> None:
-    """Parse a Gmail message, classify it, and route it."""
+def ticket_state(email: ParsedEmail) -> db.TicketState:
+    """rejected / action_needed from the matching rules.json phrases, else waiting."""
+    fields = _content_fields(email)
+    if _find_phrase(_REJECTED_PHRASES, fields):
+        return db.TicketState.REJECTED
+    if _find_phrase(_ACTION_PHRASES, fields):
+        return db.TicketState.ACTION_NEEDED
+    return db.TicketState.WAITING
+
+
+def update_ticket(email: ParsedEmail, conn: sqlite3.Connection | None = None) -> int | None:
+    """Store a job-related email on its ticket and log the ticket's new state.
+
+    Emails in the same Gmail thread share a ticket; otherwise a new ticket is made
+    (company = sender name, or address if none; title = subject). An email already stored is skipped, so
+    re-scraping the same mail is harmless. Returns the ticket id, or None if skipped.
+    ``conn`` defaults to the database from config.json.
+    """
+    if conn is None:
+        own_conn = db.connect()
+        try:
+            return update_ticket(email, own_conn)
+        finally:
+            own_conn.close()
+
+    if conn.execute("SELECT 1 FROM emails WHERE message_id = ?", (email.message_id,)).fetchone():
+        log.info("Message %s already stored; skipped", email.message_id)
+        return None
+    row = conn.execute(
+        "SELECT ticket_id FROM emails WHERE thread_id = ? AND ticket_id IS NOT NULL "
+        "ORDER BY date_utc LIMIT 1",
+        (email.thread_id,),
+    ).fetchone()
+    if row:
+        ticket_id = row[0]
+    else:  # company/title not parsed yet: use the sender and subject of the first email
+        ticket_id = db.create_ticket(
+            conn,
+            company=email.sender_name or email.sender_address,
+            title=email.subject,
+            created_at=email.received_at,
+        )
+    db.add_email(conn, email, ticket_id=ticket_id)
+    db.add_update(
+        conn, ticket_id=ticket_id, state=ticket_state(email),
+        date=email.received_at, cause="email", message_id=email.message_id,
+    )
+    return ticket_id
+
+
+def process(message: dict, conn: sqlite3.Connection | None = None) -> None:
+    """Parse a Gmail message, classify it, and route it (tickets go to ``conn``)."""
     email = parse_message(message)
     result = check(email)
     log.info(
-        "Message %s: %s (rule %d: %s)",
-        email.message_id, result.category.value, result.rule, result.reason,
+        "Message %s from %s %r: %s (rule %d: %s)",
+        email.message_id, email.sender_address, email.subject,
+        result.category.value, result.rule, result.reason,
     )
     # For now unsure is handled like job_related.
     if result.category in (Category.JOB_RELATED, Category.UNSURE):
-        update_ticket(email)
+        update_ticket(email, conn=conn)
