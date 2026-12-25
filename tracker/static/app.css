@@ -29,10 +29,24 @@ h1, h2, h3 { margin: 0; }
 
 /* Centered content: the page background shows as empty columns on both sides. */
 :root { --content-width: 1180px; --gutter: 24px; }
-.topbar {
+.topbar, .ribbon {
   padding-left: max(var(--gutter), calc((100% - var(--content-width)) / 2));
   padding-right: max(var(--gutter), calc((100% - var(--content-width)) / 2));
 }
+
+/* Ribbon under the title: list controls (sorting now, more later). */
+.ribbon {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding-top: 8px; padding-bottom: 8px; font-size: 14px;
+  background: var(--panel); border-bottom: 1px solid var(--line);
+}
+.ribbon select, .sort-order {
+  font: inherit; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); color: var(--text);
+}
+.sort-order { cursor: pointer; white-space: nowrap; }
+.sort-order:hover:not(:disabled) { background: #f2f4f7; }
+.ribbon select:disabled, .sort-order:disabled { opacity: .55; cursor: not-allowed; }
 .layout {
   flex: 1; display: flex; min-height: 0;
   width: min(var(--content-width), calc(100% - 2 * var(--gutter)));

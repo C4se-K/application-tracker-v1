@@ -1,5 +1,6 @@
 """tracker.web JSON API and page, against a temporary database (no network)."""
 
+import re
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -78,18 +79,22 @@ class WebTest(unittest.TestCase):
 
     def test_update_log(self):
         log = self.get(f"/api/tickets/{self.a}/log")
-        self.assertEqual([e["kind"] for e in log], ["created", "update", "update", "update"])
-        created = log[0]
+        # Newest first; the ticket's creation is the last (oldest) entry.
+        self.assertEqual([e["kind"] for e in log], ["update", "update", "update", "created"])
+        dates = [e["date_utc"] for e in log]
+        self.assertEqual(dates, sorted(dates, reverse=True))
+        self.assertEqual([e["state"] for e in log[:3]], ["waiting", "action_needed", "waiting"])
+        self.assertEqual(log[0]["cause"], "user")
+        self.assertIsNone(log[0]["gmail_url"])
+        self.assertEqual(log[1]["sender"], "Acme HR <hr@acme.example>")
+        self.assertEqual(log[1]["subject"], "Interview invite")
+        created = log[-1]
         self.assertEqual(created["message_id"], "m1")  # earliest email
         self.assertEqual(created["gmail_url"], "https://mail.google.com/mail/?authuser=me%40example.com#all/m1")
-        self.assertEqual([e["state"] for e in log[1:]], ["waiting", "action_needed", "waiting"])
-        self.assertEqual(log[2]["sender"], "Acme HR <hr@acme.example>")
-        self.assertEqual(log[2]["subject"], "Interview invite")
-        self.assertEqual(log[3]["cause"], "user")
-        self.assertIsNone(log[3]["gmail_url"])
 
         no_email = self.get(f"/api/tickets/{self.b}/log")
-        self.assertIsNone(no_email[0]["gmail_url"])
+        self.assertEqual(no_email[-1]["kind"], "created")
+        self.assertIsNone(no_email[-1]["gmail_url"])
         self.assertEqual(self.client.get("/api/tickets/999/log").status_code, 404)
 
     def test_emails(self):
@@ -99,6 +104,91 @@ class WebTest(unittest.TestCase):
         self.assertTrue(emails[0]["gmail_url"].endswith("#all/m2"))
         self.assertEqual(self.get(f"/api/tickets/{self.b}/emails"), [])
         self.assertEqual(self.client.get("/api/tickets/999/emails").status_code, 404)
+
+    def test_page_has_sort_control_and_versioned_assets(self):
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="sort"', html)
+        self.assertRegex(html, r'src="/static/app\.js\?v=\d+"')
+        self.assertRegex(html, r'href="/static/app\.css\?v=\d+"')
+
+    def test_sort_controls_in_ribbon_below_title(self):
+        html = self.client.get("/").get_data(as_text=True)
+        title, ribbon, layout = (html.index(s) for s in ('class="topbar"', 'class="ribbon"', 'class="layout"'))
+        self.assertLess(title, ribbon)
+        self.assertLess(ribbon, layout)
+        ribbon_html = html[ribbon:layout]
+        self.assertIn('id="sort"', ribbon_html)
+        toggle = re.search(r"<button[^>]*id=\"sort-order\"[^>]*>", ribbon_html)
+        self.assertIsNotNone(toggle)
+        self.assertNotIn("hidden", toggle.group(0))  # always visible
+
+    def test_sort_latest_is_default(self):
+        default = self.get("/api/tickets")
+        self.assertEqual(self.get("/api/tickets?sort=latest"), default)
+        self.assertEqual(self.get("/api/tickets?sort="), default)  # empty → default
+        self.assertEqual([t["id"] for t in default], [self.b, self.a])
+
+    def test_unknown_sort_or_order_rejected(self):
+        response = self.client.get("/api/tickets?sort=bogus")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json(), {"error": "unknown sort", "allowed": ["latest", "state"]})
+        response = self.client.get("/api/tickets?sort=latest&order=sideways")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json(), {"error": "unknown order", "allowed": ["asc", "desc"]})
+
+    def test_sort_options_endpoint(self):
+        sorts = self.get("/api/sorts")
+        self.assertEqual(sorts["default"], "latest")
+        self.assertEqual(sorts["options"], [
+            {"key": "latest", "label": "Latest updated", "default_order": "desc",
+             "asc_label": "Oldest first", "desc_label": "Newest first"},
+            {"key": "state", "label": "State", "default_order": "asc",
+             "asc_label": "Action needed first", "desc_label": "Rejected first"},
+        ])
+
+    def test_latest_toggle(self):
+        ids = lambda url: [t["id"] for t in self.get(url)]  # noqa: E731
+        self.assertEqual(ids("/api/tickets?sort=latest&order=desc"), [self.b, self.a])
+        self.assertEqual(ids("/api/tickets?sort=latest"), [self.b, self.a])  # default: desc
+        self.assertEqual(ids("/api/tickets?sort=latest&order=asc"), [self.a, self.b])
+
+    def test_state_sort_and_toggle(self):
+        conn = db.connect(self.path)
+        try:
+            c = db.create_ticket(conn, company="Initech", created_at=NOW - timedelta(days=3))
+            db.add_update(conn, ticket_id=c, state="action_needed", date=NOW - timedelta(days=3), cause="user")
+            # Two waiting tickets: the more recently updated one comes first in both directions.
+            w = db.create_ticket(conn, company="Hooli", created_at=NOW - timedelta(days=5))
+            db.add_update(conn, ticket_id=w, state="waiting", date=NOW - timedelta(hours=3), cause="user")
+            none = db.create_ticket(conn, company="No updates", created_at=NOW)
+        finally:
+            conn.close()
+        # a = waiting (updated 1 day ago), b = rejected
+        ids = lambda url: [t["id"] for t in self.get(url)]  # noqa: E731
+        expected_asc = [c, w, self.a, self.b, none]
+        self.assertEqual(ids("/api/tickets?sort=state"), expected_asc)  # default: asc
+        self.assertEqual(ids("/api/tickets?sort=state&order=asc"), expected_asc)
+        # Flipped: rejected first; no-updates still last; ties still newest first.
+        self.assertEqual(ids("/api/tickets?sort=state&order=desc"), [self.b, w, self.a, c, none])
+
+    def test_sort_tickets_sql(self):
+        self.assertIn("DESC", web.sort_tickets_sql("latest"))
+        self.assertNotIn("{dir}", web.sort_tickets_sql("state", "desc"))
+        self.assertTrue(web.sort_tickets_sql("latest", "asc").startswith(
+            "COALESCE(last_updated_utc, first_created_utc) ASC"))
+        with self.assertRaises(ValueError):
+            web.sort_tickets_sql("id; DROP TABLE tickets")
+        with self.assertRaises(ValueError):
+            web.sort_tickets_sql("latest", "ASC; DROP TABLE tickets")
+
+    def test_new_sort_is_one_registry_entry(self):
+        oldest = web.SortOption("Created", "first_created_utc {dir}, id {dir}",
+                                default_order="asc", asc_label="Oldest first", desc_label="Newest first")
+        with mock.patch.object(web, "SORTS", dict(web.SORTS, created=oldest)):
+            self.assertEqual([t["id"] for t in self.get("/api/tickets?sort=created")], [self.a, self.b])
+            self.assertEqual([t["id"] for t in self.get("/api/tickets?sort=created&order=desc")], [self.b, self.a])
+            keys = [o["key"] for o in self.get("/api/sorts")["options"]]
+            self.assertEqual(keys, ["latest", "state", "created"])
 
     def test_gmail_url_without_account(self):
         self.assertEqual(web.gmail_url("abc", None), "https://mail.google.com/mail/u/0/#all/abc")

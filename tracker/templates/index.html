@@ -4,13 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Application tracker</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  <link rel="stylesheet" href="{{ static_url('app.css') }}">
 </head>
 <body>
   <header class="topbar">
     <h1>Application tracker</h1>
     <span id="ticket-count" class="muted"></span>
   </header>
+
+  <div class="ribbon" role="toolbar" aria-label="Ticket list controls">
+    <label for="sort" class="muted">Sort by</label>
+    <select id="sort"></select>
+    <button type="button" id="sort-order" class="sort-order">↓ Descending</button>
+  </div>
 
   <main class="layout">
     <nav class="list-pane" aria-label="Tickets">
@@ -23,6 +29,6 @@
     </section>
   </main>
 
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="{{ static_url('app.js') }}"></script>
 </body>
 </html>

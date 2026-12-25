@@ -52,8 +52,111 @@ function gmailLink(url) {
 
 async function api(path) {
   const response = await fetch(path);
-  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+  if (!response.ok) {
+    const error = new Error(`${response.status} ${response.statusText}`);
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
+}
+
+// ---- sorting -----------------------------------------------------------------
+// Options come from the server (SORTS in tracker/web.py): a dropdown picks the
+// sort, a toggle flips its direction. Sorting is optional: if anything about it
+// fails, the list still loads in the server's default order.
+
+const SORT_STORAGE_KEY = "tracker.sort";
+const ORDER_STORAGE_KEY = "tracker.order";
+const sorting = { options: [], order: "" }; // order: "asc" | "desc" | "" (server default)
+
+const store = {
+  get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+  set(key, value) { try { localStorage.setItem(key, value); } catch { /* storage blocked */ } },
+  remove(key) { try { localStorage.removeItem(key); } catch { /* storage blocked */ } },
+};
+
+function currentSort() {
+  const select = $("#sort");
+  return select && !select.disabled ? select.value : "";
+}
+
+function currentOption() {
+  return sorting.options.find((o) => o.key === currentSort()) || null;
+}
+
+const isOrder = (value) => value === "asc" || value === "desc";
+
+function defaultOrder() {
+  const order = currentOption()?.default_order;
+  return isOrder(order) ? order : "desc";
+}
+
+// The toggle is always visible; it is only disabled when sorting is unavailable.
+function renderOrderToggle() {
+  const toggle = $("#sort-order");
+  if (!toggle) return;
+  if (!currentSort()) {
+    toggle.disabled = true;
+    toggle.textContent = "↓ Default order";
+    toggle.title = "Sorting is unavailable";
+    return;
+  }
+  const option = currentOption() || {};
+  const ascLabel = option.asc_label || "Ascending";
+  const descLabel = option.desc_label || "Descending";
+  const asc = sorting.order === "asc";
+  toggle.disabled = false;
+  toggle.textContent = `${asc ? "↑" : "↓"} ${asc ? ascLabel : descLabel}`;
+  toggle.title = `Switch to: ${asc ? descLabel : ascLabel}`;
+}
+
+async function loadSorts() {
+  const select = $("#sort");
+  if (!select) { renderOrderToggle(); return; } // page without a sort dropdown
+  try {
+    const { default: fallback, options } = await api("/api/sorts");
+    sorting.options = options;
+    select.replaceChildren(...options.map((o) => el("option", { value: o.key, text: o.label })));
+    const saved = store.get(SORT_STORAGE_KEY);
+    select.value = options.some((o) => o.key === saved) ? saved : fallback;
+    const savedOrder = store.get(ORDER_STORAGE_KEY);
+    sorting.order = isOrder(savedOrder) ? savedOrder : defaultOrder();
+  } catch {
+    select.disabled = true;
+    renderOrderToggle();
+    return;
+  }
+  renderOrderToggle();
+
+  select.addEventListener("change", () => {
+    sorting.order = defaultOrder(); // each sort starts in its natural direction
+    store.set(SORT_STORAGE_KEY, select.value);
+    store.set(ORDER_STORAGE_KEY, sorting.order);
+    renderOrderToggle();
+    loadTickets();
+  });
+  $("#sort-order")?.addEventListener("click", () => {
+    sorting.order = sorting.order === "asc" ? "desc" : "asc";
+    store.set(ORDER_STORAGE_KEY, sorting.order);
+    renderOrderToggle();
+    loadTickets();
+  });
+}
+
+async function fetchTickets() {
+  const sort = currentSort();
+  if (!sort) return api("/api/tickets");
+  const params = new URLSearchParams({ sort });
+  if (sorting.order) params.set("order", sorting.order);
+  try {
+    return await api(`/api/tickets?${params}`);
+  } catch (err) {
+    if (err.status !== 400) throw err;
+    // Unknown sort or order (e.g. a stale saved choice): forget it, use the default order.
+    store.remove(SORT_STORAGE_KEY);
+    store.remove(ORDER_STORAGE_KEY);
+    return api("/api/tickets");
+  }
 }
 
 // ---- left column -------------------------------------------------------------
@@ -61,7 +164,7 @@ async function api(path) {
 async function loadTickets() {
   const list = $("#ticket-list");
   try {
-    const tickets = await api("/api/tickets");
+    const tickets = await fetchTickets();
     list.replaceChildren(...tickets.map((t) => el("li", {},
       el("button", {
         type: "button",
@@ -80,8 +183,12 @@ async function loadTickets() {
     $("#list-empty").hidden = tickets.length > 0;
     $("#ticket-count").textContent = `${tickets.length} ticket${tickets.length === 1 ? "" : "s"}`;
 
-    const fromHash = Number((location.hash.match(/^#ticket-(\d+)$/) || [])[1]);
-    if (fromHash && tickets.some((t) => t.id === fromHash)) selectTicket(fromHash);
+    if (selectedId !== null) {
+      markSelected(selectedId); // re-sorted: keep the current selection
+    } else {
+      const fromHash = Number((location.hash.match(/^#ticket-(\d+)$/) || [])[1]);
+      if (fromHash && tickets.some((t) => t.id === fromHash)) selectTicket(fromHash);
+    }
   } catch (err) {
     list.replaceChildren(el("li", { class: "empty error", text: `Could not load tickets (${err.message}).` }));
   }
@@ -203,4 +310,5 @@ async function loadEmails(id) {
   if (selectedId === id && body) body.replaceChildren(...content);
 }
 
-loadTickets();
+// Sorting never blocks the list: tickets load even if loadSorts fails.
+loadSorts().catch(() => {}).finally(loadTickets);
