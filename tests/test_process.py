@@ -3,8 +3,9 @@
 import base64
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
-from tracker.process import html_to_text, parse_message
+from tracker.process import Category, check, html_to_text, parse_message, process
 
 
 def _b64(text: str, charset: str = "utf-8") -> str:
@@ -144,6 +145,37 @@ class HtmlToTextTest(unittest.TestCase):
             "<style>p{}</style>done"
         )
         self.assertEqual(text, "Reply to <jane@x.com> soon.\nLine 2 & more\n\nlink\n\nA B\n\ndone")
+
+
+class ProcessRoutingTest(unittest.TestCase):
+    def setUp(self):
+        self.message = _message(parts=[_part("text/plain", "Thanks for applying")])
+
+    def test_check_placeholder_returns_job_related(self):
+        category = check(parse_message(self.message))
+        self.assertIs(category, Category.JOB_RELATED)
+        self.assertEqual(category, "job_related")
+
+    def test_job_related_calls_update_ticket_and_logs_branch(self):
+        with mock.patch("tracker.process.update_ticket") as update_ticket, \
+             self.assertLogs("application-tracker", level="INFO") as logs:
+            process(self.message)
+        update_ticket.assert_called_once()
+        [email] = update_ticket.call_args.args
+        self.assertEqual(email.message_id, "msg1")
+        self.assertEqual(logs.output, ["INFO:application-tracker:Message msg1: job_related"])
+
+    def test_other_branches_do_not_call_update_ticket(self):
+        for category in (Category.NOT_JOB_RELATED, Category.UNSURE):
+            with self.subTest(category=category.value), \
+                 mock.patch("tracker.process.check", return_value=category), \
+                 mock.patch("tracker.process.update_ticket") as update_ticket, \
+                 self.assertLogs("application-tracker", level="INFO") as logs:
+                process(self.message)
+                update_ticket.assert_not_called()
+                self.assertEqual(
+                    logs.output, [f"INFO:application-tracker:Message msg1: {category.value}"]
+                )
 
 
 if __name__ == "__main__":

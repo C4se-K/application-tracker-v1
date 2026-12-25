@@ -4,20 +4,28 @@ main.py calls ``process(message)`` once per message, oldest first. ``message`` i
 full-format Gmail message resource (see sync.py). Any exception raised here is
 logged by main.py in the ``process_errors`` table; the rest of the batch continues.
 
-The first step is ``parse_message()``, which flattens Gmail's nested
-payload/parts structure into a ``ParsedEmail`` with plain-text values.
+Pipeline:
+1. ``parse_message()`` flattens Gmail's nested payload/parts structure into a
+   ``ParsedEmail`` with plain-text values.
+2. ``check()`` classifies it as job_related, not_job_related or unsure (placeholder).
+3. job_related emails go to ``update_ticket()`` (placeholder); the other two
+   outcomes do nothing yet. The message id and branch are logged.
 """
 
 from __future__ import annotations
 
 import base64
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.header import decode_header, make_header
 from email.message import Message
 from email.utils import parseaddr
+from enum import Enum
 from html.parser import HTMLParser
+
+log = logging.getLogger("application-tracker")  # same logger as main.py
 
 
 @dataclass
@@ -235,7 +243,33 @@ def parse_message(message: dict) -> ParsedEmail:
     )
 
 
+class Category(str, Enum):
+    """Outcome of ``check()``; compares equal to the plain strings."""
+
+    JOB_RELATED = "job_related"
+    NOT_JOB_RELATED = "not_job_related"
+    UNSURE = "unsure"
+
+
+def check(email: ParsedEmail) -> Category:
+    """Classify an email. Placeholder: always job_related."""
+    # TODO: real classification.
+    return Category.JOB_RELATED
+
+
+def update_ticket(email: ParsedEmail) -> None:
+    """Create or update the application ticket for a job-related email. Placeholder."""
+    # TODO: implement.
+
+
 def process(message: dict) -> None:
-    """Process a single Gmail message."""
-    email = parse_message(message)  # noqa: F841 - later steps will use it
-    # TODO: next processing steps.
+    """Parse a Gmail message, classify it, and route it."""
+    email = parse_message(message)
+    category = check(email)
+    log.info("Message %s: %s", email.message_id, category.value)
+    if category is Category.JOB_RELATED:
+        update_ticket(email)
+    elif category is Category.NOT_JOB_RELATED:
+        ...  # TODO
+    else:  # Category.UNSURE
+        ...  # TODO

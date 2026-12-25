@@ -1,4 +1,8 @@
-"""SQLite log of Gmail scrape runs and of per-email processing errors.
+"""SQLite storage: Gmail scrape runs, per-email processing errors, and job
+application tickets (tickets, their update_log history, and their emails).
+
+A ticket's current state and last-updated time are not stored on the ticket;
+they come from its newest update_log row (see the ``ticket_status`` view).
 
 The database path comes from ``db_path`` in config.json (project root).
 Environment variables such as %APPDATA% in the path are expanded.
@@ -26,7 +30,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
+from typing import Protocol
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent  # repo root (this file is in tracker/)
 CONFIG_PATH = PROJECT_ROOT / "config.json"
@@ -64,7 +70,66 @@ CREATE TABLE IF NOT EXISTS process_errors (
 );
 CREATE INDEX IF NOT EXISTS idx_process_errors_audited_id
     ON process_errors (audited, id);
+
+CREATE TABLE IF NOT EXISTS tickets (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    company           TEXT,
+    title             TEXT,
+    first_created_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS emails (
+    message_id     TEXT PRIMARY KEY,
+    thread_id      TEXT NOT NULL,
+    sender_name    TEXT,
+    sender_address TEXT NOT NULL,
+    subject        TEXT NOT NULL DEFAULT '',
+    date_utc       TEXT NOT NULL,
+    text           TEXT NOT NULL DEFAULT '',
+    ticket_id      INTEGER REFERENCES tickets (id)
+);
+CREATE INDEX IF NOT EXISTS idx_emails_ticket ON emails (ticket_id);
+CREATE INDEX IF NOT EXISTS idx_emails_thread ON emails (thread_id);
+
+CREATE TABLE IF NOT EXISTS update_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id  INTEGER NOT NULL REFERENCES tickets (id),
+    state      TEXT    NOT NULL,
+    date_utc   TEXT    NOT NULL,
+    cause      TEXT    NOT NULL CHECK (cause IN ('email', 'user')),
+    message_id TEXT    REFERENCES emails (message_id),
+    CHECK (
+        (cause = 'email' AND message_id IS NOT NULL)
+        OR (cause = 'user' AND message_id IS NULL)
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_update_log_ticket_date
+    ON update_log (ticket_id, date_utc, id);
+
+CREATE VIEW IF NOT EXISTS ticket_status AS
+SELECT t.id, t.company, t.title, t.first_created_utc,
+       l.state    AS current_state,
+       l.date_utc AS last_updated_utc
+FROM tickets t
+LEFT JOIN (
+    SELECT ticket_id, state, date_utc,
+           ROW_NUMBER() OVER (
+               PARTITION BY ticket_id ORDER BY date_utc DESC, id DESC
+           ) AS rn
+    FROM update_log
+) l ON l.ticket_id = t.id AND l.rn = 1;
 """
+
+
+class TicketState(str, Enum):
+    """Allowed ``update_log.state`` values (checked here, not by SQLite)."""
+
+    WAITING = "waiting"  # applied, or did my part; waiting to hear back
+    ACTION_NEEDED = "action_needed"  # an interview or assessment needs me
+    REJECTED = "rejected"
+
+
+CAUSES = ("email", "user")
 
 
 def load_config(path: Path = CONFIG_PATH) -> dict:
@@ -90,6 +155,7 @@ def connect(db_path: Path | str | None = None) -> sqlite3.Connection:
     """Open the database (path from config.json unless given) and ensure the schema."""
     conn = sqlite3.connect(db_path if db_path is not None else get_db_path())
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     init_db(conn)
     return conn
 
@@ -255,6 +321,107 @@ def unaudited_process_errors(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 def mark_process_error_audited(conn: sqlite3.Connection, error_id: int) -> None:
     with conn:
         conn.execute("UPDATE process_errors SET audited = 1 WHERE id = ?", (error_id,))
+
+
+# --- tickets -----------------------------------------------------------------
+
+class EmailLike(Protocol):
+    """The ParsedEmail fields stored in ``emails`` (see tracker.process)."""
+
+    message_id: str
+    thread_id: str
+    sender_name: str
+    sender_address: str
+    subject: str
+    received_at: datetime
+    body: str
+
+
+def _utc_text(moment: datetime, name: str) -> str:
+    if moment.tzinfo is None:
+        raise ValueError(f"{name} must be timezone-aware (UTC)")
+    return moment.astimezone(timezone.utc).isoformat()
+
+
+def create_ticket(
+    conn: sqlite3.Connection,
+    *,
+    company: str | None = None,
+    title: str | None = None,
+    created_at: datetime | None = None,
+) -> int:
+    """Create a ticket (company and title may be empty for now). Returns its id."""
+    created = _utc_text(created_at or _utc_now(), "created_at")
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO tickets (company, title, first_created_utc) VALUES (?, ?, ?)",
+            (company or None, title or None, created),
+        )
+    return cur.lastrowid
+
+
+def add_email(
+    conn: sqlite3.Connection, email: EmailLike, *, ticket_id: int | None = None
+) -> None:
+    """Store a parsed email, optionally attached to a ticket."""
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO emails (
+                message_id, thread_id, sender_name, sender_address,
+                subject, date_utc, text, ticket_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                email.message_id,
+                email.thread_id,
+                email.sender_name or None,
+                email.sender_address,
+                email.subject or "",
+                _utc_text(email.received_at, "received_at"),
+                email.body or "",
+                ticket_id,
+            ),
+        )
+
+
+def add_update(
+    conn: sqlite3.Connection,
+    *,
+    ticket_id: int,
+    state: TicketState | str,
+    date: datetime,
+    cause: str,
+    message_id: str | None = None,
+) -> int:
+    """Append a state change to a ticket's update_log. Returns the new row id.
+
+    ``cause`` is "email" (``message_id`` required, the email must already be
+    stored) or "user" (no ``message_id``).
+    """
+    state = TicketState(state)  # ValueError for an unknown state
+    if cause not in CAUSES:
+        raise ValueError(f"cause must be one of {CAUSES}, got {cause!r}")
+    if cause == "email" and not message_id:
+        raise ValueError("cause 'email' needs a message_id")
+    if cause == "user" and message_id:
+        raise ValueError("cause 'user' must not have a message_id")
+    with conn:
+        cur = conn.execute(
+            """
+            INSERT INTO update_log (ticket_id, state, date_utc, cause, message_id)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (ticket_id, state.value, _utc_text(date, "date"), cause, message_id),
+        )
+    return cur.lastrowid
+
+
+def ticket_status(conn: sqlite3.Connection, ticket_id: int) -> sqlite3.Row | None:
+    """The ticket with its current_state and last_updated_utc (from its newest log row)."""
+    return conn.execute(
+        "SELECT * FROM ticket_status WHERE id = ?", (ticket_id,)
+    ).fetchone()
 
 
 @dataclass
