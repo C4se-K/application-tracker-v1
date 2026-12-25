@@ -33,7 +33,7 @@ class RunCycleTest(unittest.TestCase):
 
     def test_success_processes_oldest_first_and_records_run(self):
         seen = []
-        self.run_cycle(lambda conn: _result(), lambda m: seen.append(m["id"]))
+        self.run_cycle(lambda conn: _result(), lambda m, conn: seen.append(m["id"]))
         self.assertEqual(seen, ["m0", "m1", "m2", "m3"])
         [run] = self.runs()
         self.assertEqual(run["succeeded"], 1)
@@ -46,7 +46,7 @@ class RunCycleTest(unittest.TestCase):
     def test_failing_email_is_logged_and_batch_still_succeeds(self):
         seen = []
 
-        def process(message):
+        def process(message, conn):
             seen.append(message["id"])
             if message["id"] == "m2":
                 raise ValueError("boom")

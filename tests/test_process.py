@@ -5,7 +5,10 @@ import unittest
 from datetime import datetime, timezone
 from unittest import mock
 
-from tracker.process import Category, CheckResult, check, html_to_text, parse_message, process
+from tracker import db
+from tracker.process import (
+    Category, CheckResult, check, html_to_text, parse_message, process, update_ticket,
+)
 
 
 def _b64(text: str, charset: str = "utf-8") -> str:
@@ -166,7 +169,7 @@ class ProcessRoutingTest(unittest.TestCase):
         [email] = update_ticket.call_args.args
         self.assertEqual(email.message_id, "msg1")
         self.assertEqual(logs.output, [
-            "INFO:application-tracker:Message msg1: job_related "
+            "INFO:application-tracker:Message msg1 from jane@example.com 'Hello': job_related "
             "(rule 3: application phrase 'thanks for applying' in body)"
         ])
 
@@ -178,7 +181,7 @@ class ProcessRoutingTest(unittest.TestCase):
             process(self.message)
         update_ticket.assert_called_once()
         self.assertEqual(logs.output, [
-            "INFO:application-tracker:Message msg1: unsure (rule 4: job word 'role' in body)"
+            "INFO:application-tracker:Message msg1 from jane@example.com 'Hello': unsure (rule 4: job word 'role' in body)"
         ])
 
     def test_not_job_related_does_not_call_update_ticket(self):
@@ -189,8 +192,79 @@ class ProcessRoutingTest(unittest.TestCase):
             process(self.message)
         update_ticket.assert_not_called()
         self.assertEqual(logs.output, [
-            "INFO:application-tracker:Message msg1: not_job_related (rule 5: no rule matched)"
+            "INFO:application-tracker:Message msg1 from jane@example.com 'Hello': not_job_related (rule 5: no rule matched)"
         ])
+
+
+class UpdateTicketTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = db.connect(":memory:")
+        self.addCleanup(self.conn.close)
+
+    def email(self, message_id, thread_id, text):
+        message = _message(parts=[_part("text/plain", text)])
+        message["id"], message["threadId"] = message_id, thread_id
+        return parse_message(message)
+
+    def states(self, ticket_id):
+        return [r["state"] for r in self.conn.execute(
+            "SELECT state FROM update_log WHERE ticket_id = ? ORDER BY id", (ticket_id,))]
+
+    def test_new_thread_creates_ticket_with_email_and_state(self):
+        ticket = update_ticket(self.email("a", "t1", "Thanks for applying"), self.conn)
+        self.assertEqual(self.states(ticket), ["waiting"])
+        [row] = self.conn.execute("SELECT * FROM emails").fetchall()
+        self.assertEqual((row["message_id"], row["ticket_id"]), ("a", ticket))
+        self.assertEqual(db.ticket_status(self.conn, ticket)["current_state"], "waiting")
+
+    def test_same_thread_reuses_ticket_and_sets_state(self):
+        first = update_ticket(self.email("a", "t1", "Thanks for applying"), self.conn)
+        second = update_ticket(self.email("b", "t1", "We'd like to schedule an interview"), self.conn)
+        third = update_ticket(self.email("c", "t1", "We are not moving forward."), self.conn)
+        self.assertEqual({first, second, third}, {first})
+        self.assertEqual(self.states(first), ["waiting", "action_needed", "rejected"])
+
+    def ticket(self, ticket_id):
+        return self.conn.execute(
+            "SELECT company, title FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+
+    def test_ticket_named_after_sender_and_subject(self):
+        ticket = update_ticket(self.email("a", "t1", "x"), self.conn)
+        self.assertEqual(tuple(self.ticket(ticket)), ("Jane Doe", "Hello"))
+
+    def test_sender_without_name_uses_address(self):
+        email = self.email("a", "t1", "x")
+        email.sender_name = ""
+        ticket = update_ticket(email, self.conn)
+        self.assertEqual(self.ticket(ticket)["company"], "jane@example.com")
+
+    def test_later_email_in_thread_keeps_company_and_title(self):
+        first = update_ticket(self.email("a", "t1", "x"), self.conn)
+        later = self.email("b", "t1", "y")
+        later.sender_name, later.subject = "Someone Else", "Re: Hello"
+        update_ticket(later, self.conn)
+        self.assertEqual(tuple(self.ticket(first)), ("Jane Doe", "Hello"))
+
+    def test_other_thread_gets_new_ticket(self):
+        first = update_ticket(self.email("a", "t1", "x"), self.conn)
+        second = update_ticket(self.email("b", "t2", "x"), self.conn)
+        self.assertNotEqual(first, second)
+
+    def test_already_stored_email_is_skipped(self):
+        update_ticket(self.email("a", "t1", "x"), self.conn)
+        with self.assertLogs("application-tracker", level="INFO"):
+            self.assertIsNone(update_ticket(self.email("a", "t1", "x"), self.conn))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM tickets").fetchone()[0], 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM update_log").fetchone()[0], 1)
+
+    def test_process_stores_job_mail_and_skips_other_mail(self):
+        with self.assertLogs("application-tracker", level="INFO"):
+            process(_message(parts=[_part("text/plain", "Thanks for applying")]), conn=self.conn)
+            other = _message(parts=[_part("text/plain", "Tacos on Friday?")])
+            other["id"] = "msg2"
+            process(other, conn=self.conn)
+        ids = [r[0] for r in self.conn.execute("SELECT message_id FROM emails")]
+        self.assertEqual(ids, ["msg1"])
 
 
 if __name__ == "__main__":
