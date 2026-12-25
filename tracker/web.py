@@ -5,8 +5,10 @@ Run from the repo root::
     python -m tracker.web                 # the real database from config.json
     python -m tracker.web --db demo.db    # e.g. the demo data from scripts.seed_demo
 
-Then open http://127.0.0.1:5000. The site only reads from the database and only
-listens on this computer (127.0.0.1).
+Then open http://127.0.0.1:5000. The site only listens on this computer
+(127.0.0.1). It reads from the database, with one write: marking an
+action-needed ticket as handled (POST /api/tickets/<id>/handled), which logs a
+user update back to "waiting".
 """
 
 from __future__ import annotations
@@ -214,6 +216,24 @@ def create_app(db_path: Path | str | None = None) -> Flask:
             "latest_email": email_json(latest) if latest else None,
         })
 
+    @app.post("/api/tickets/<int:ticket_id>/handled")
+    def ticket_handled(ticket_id: int):
+        # JSON only: a cross-site form can't send it without a CORS preflight,
+        # so other websites can't trigger this on 127.0.0.1.
+        if not request.is_json:
+            return jsonify({"error": "expected a JSON request"}), 415
+        t = ticket_or_404(ticket_id)
+        if t["current_state"] != db.TicketState.ACTION_NEEDED.value:
+            return jsonify({"error": "ticket is not action needed"}), 409
+        db.add_update(
+            conn(),
+            ticket_id=ticket_id,
+            state=db.TicketState.WAITING,
+            date=datetime.now(timezone.utc),
+            cause="user",
+        )
+        return jsonify({"id": ticket_id, "state": db.TicketState.WAITING.value})
+
     @app.get("/api/tickets/<int:ticket_id>/log")
     def ticket_log(ticket_id: int):
         t = ticket_or_404(ticket_id)
@@ -258,6 +278,92 @@ def create_app(db_path: Path | str | None = None) -> Flask:
             "gmail_url": gmail_url(first_email["message_id"], account_email()) if first_email else None,
         })
         return jsonify(entries)
+
+    # --- error log ------------------------------------------------------------
+    # Two sources: per-email processing errors and failed scrape runs. Their ids
+    # overlap, so every entry carries a kind ("process" | "scrape") with its id.
+
+    @app.get("/api/errors")
+    def errors():
+        c = conn()
+        process = [
+            {
+                "kind": "process",
+                "id": r["id"],
+                "date_utc": r["occurred_at_utc"],
+                "error_type": r["error_type"],
+                "error_message": r["error_message"],
+                "audited": bool(r["audited"]),
+            }
+            for r in c.execute("SELECT * FROM process_errors")
+        ]
+        scrape = [
+            {
+                "kind": "scrape",
+                "id": r["id"],
+                "date_utc": r["started_at_utc"],
+                "error_type": r["error_type"],
+                "error_message": r["error_message"],
+                "audited": None,
+            }
+            for r in c.execute("SELECT * FROM scrape_runs WHERE succeeded = 0")
+        ]
+        entries = process + scrape
+        entries.sort(key=lambda e: (e["date_utc"], e["kind"], e["id"]), reverse=True)
+        return jsonify(entries)
+
+    @app.get("/api/errors/process/<int:error_id>")
+    def process_error(error_id: int):
+        c = conn()
+        r = c.execute("SELECT * FROM process_errors WHERE id = ?", (error_id,)).fetchone()
+        if r is None:
+            abort(404)
+        run = None
+        if r["scrape_run_id"] is not None:
+            run = c.execute(
+                "SELECT id, started_at_utc, succeeded FROM scrape_runs WHERE id = ?",
+                (r["scrape_run_id"],),
+            ).fetchone()
+        email = c.execute(
+            "SELECT * FROM emails WHERE message_id = ?", (r["message_id"],)
+        ).fetchone()
+        return jsonify({
+            "kind": "process",
+            "id": r["id"],
+            "occurred_at_utc": r["occurred_at_utc"],
+            "message_id": r["message_id"],
+            "error_type": r["error_type"],
+            "error_message": r["error_message"],
+            "traceback": r["traceback"],
+            "audited": bool(r["audited"]),
+            "scrape_run": {
+                "id": run["id"],
+                "started_at_utc": run["started_at_utc"],
+                "succeeded": bool(run["succeeded"]),
+            } if run else None,
+            "email": {
+                "subject": email["subject"],
+                "sender": _sender(email),
+                "date_utc": email["date_utc"],
+                "ticket_id": email["ticket_id"],
+            } if email else None,
+            "gmail_url": gmail_url(r["message_id"], account_email()),
+        })
+
+    @app.get("/api/errors/scrape/<int:run_id>")
+    def scrape_error(run_id: int):
+        c = conn()
+        r = c.execute(
+            "SELECT * FROM scrape_runs WHERE id = ? AND succeeded = 0", (run_id,)
+        ).fetchone()
+        if r is None:
+            abort(404)
+        count = c.execute(
+            "SELECT COUNT(*) FROM process_errors WHERE scrape_run_id = ?", (run_id,)
+        ).fetchone()[0]
+        data = {key: r[key] for key in r.keys()}
+        data.update(kind="scrape", succeeded=False, process_error_count=count)
+        return jsonify(data)
 
     @app.get("/api/tickets/<int:ticket_id>/emails")
     def ticket_emails(ticket_id: int):
