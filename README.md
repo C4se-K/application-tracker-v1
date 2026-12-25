@@ -4,6 +4,8 @@ A local daemon that reads your Gmail and turns job-application emails into track
 
 A confirmation email creates a ticket, later emails in the same thread update it, and a local dashboard shows which applications need a reply. Gmail access is read-only, and everything stays on your machine.
 
+More detail on the rules, data model and decisions: [docs/DESIGN.md](docs/DESIGN.md).
+
 ## How it works
 
 ```mermaid
