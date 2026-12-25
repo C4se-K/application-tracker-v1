@@ -13,10 +13,14 @@ import sys
 import unittest
 from collections import Counter
 
-from tracker.process import Category, check, load_rules, parse_message
+import json
+import tempfile
+from pathlib import Path
+
+from tracker.process import Category, check, load_rules, load_sender_rules, parse_message
 
 J, N, U = Category.JOB_RELATED, Category.NOT_JOB_RELATED, Category.UNSURE
-RULE_CATEGORY = {1: N, 2: J, 3: J, 4: U, 5: N}
+RULE_CATEGORY = {1: N, 2: J, 3: J, 4: U, 5: N, 6: N}  # rule 0 (sender rules) varies: category=
 
 
 def _b64(text: str) -> str:
@@ -47,14 +51,17 @@ def mail(frm, subject, plain=None, html=None, headers=None, snippet=""):
     }
 
 
-def case(name, rule, truly_job, **message):
-    return {"name": name, "rule": rule, "truly_job": truly_job, "message": mail(**message)}
+def case(name, rule, truly_job, category=None, **message):
+    return {
+        "name": name, "rule": rule, "truly_job": truly_job,
+        "category": category or RULE_CATEGORY[rule], "message": mail(**message),
+    }
 
 
 CASES = [
     # --- 1. job alert / newsletter phrase -> not_job_related -------------------
     # (subject, sender name, Reply-To name, List-Id only; body/HTML/snippet are not searched)
-    case("LinkedIn alert subject", 1, False, frm="LinkedIn <jobs-noreply@linkedin.com>",
+    case("LinkedIn alert subject (LinkedIn sender rule)", 0, False, category=N, frm="LinkedIn <jobs-noreply@linkedin.com>",
          subject="Jobs you may be interested in", plain="Data Analyst at Initech\nView job"),
     case("Indeed alert subject", 1, False, frm="Indeed <alert@indeed.com>",
          subject="Job Alert: Python Developer in Austin", plain="12 new results"),
@@ -67,7 +74,7 @@ CASES = [
     case("alert phrase only in HTML part (not searched)", 5, False, frm="Board <hello@jobboard.example>",
          subject="Your digest", plain="View this email in your browser.",
          html="<p>Jobs you may be <b>interested in</b></p>"),
-    case("plural in sender name", 1, False, frm="LinkedIn Job Alerts <jobalerts-noreply@linkedin.com>",
+    case("plural in sender name (LinkedIn sender rule)", 0, False, category=N, frm="LinkedIn Job Alerts <jobalerts-noreply@linkedin.com>",
          subject="Software Engineer at Acme", plain="See more"),
     case("alert in List-Id", 1, False, frm="Digest <digest@board.example>",
          subject="Daily digest", plain="Today's picks",
@@ -191,7 +198,7 @@ CASES = [
          subject="Re: Q3 plan", plain="Heads up, the migration is not moving forward this quarter."),
 
     # --- 4. weak job word -> unsure --------------------------------------------
-    case("recruiter InMail", 4, True, frm="LinkedIn <inmail-hit-reply@linkedin.com>",
+    case("recruiter InMail (LinkedIn sender rule)", 0, True, category=U, frm="LinkedIn <inmail-hit-reply@linkedin.com>",
          subject="Sam sent you a message", plain="I'm a recruiter at Acme."),
     case("role at a startup", 4, True, frm="Agency <alex@agency.example>",
          subject="Exciting role at a fintech", plain="Interested?"),
@@ -286,8 +293,111 @@ class CheckRulesTest(unittest.TestCase):
             with self.subTest(c["name"]):
                 result = check(parse_message(c["message"]))
                 self.assertEqual((result.rule, result.category),
-                                 (c["rule"], RULE_CATEGORY[c["rule"]]), result.reason)
+                                 (c["rule"], c["category"]), result.reason)
                 self.assertTrue(result.reason)
+
+
+UNSUB = {"List-Unsubscribe": "<https://news.example/unsub>"}
+
+
+def parsed(frm, subject, plain="Hello", headers=None):
+    return parse_message(mail(frm=frm, subject=subject, plain=plain, headers=headers))
+
+
+class HandshakeRulesTest(unittest.TestCase):
+    FROM = "Handshake <handshake@notifications.joinhandshake.com>"
+
+    def test_job_ad_subjects_are_not_job_related(self):
+        for subject in (
+            "New Software Engineer I at Relativity Space",
+            "New Software Engineering Intern  at MKS, inc.",
+            "Keisuke, Taskdesk sees you as a top applicant for Software Engineer",
+            "Flexible jobs near you this week",
+        ):
+            with self.subTest(subject):
+                result = check(parsed(self.FROM, subject, plain="A great role for you."))
+                self.assertEqual((result.rule, result.category), (0, N), result.reason)
+
+    def test_reason_names_the_conditions(self):
+        result = check(parsed(self.FROM, "New Software Developer at Epic"))
+        self.assertEqual(result.reason,
+                         "sender rule joinhandshake.com: subject starts with 'new' and contains 'at'")
+
+    def test_not_ads(self):
+        for subject in ("Newsletter at a glance", "News at Handshake", "New feature for you",
+                        "Your data at rest"):
+            with self.subTest(subject):
+                self.assertNotEqual(check(parsed(self.FROM, subject)).rule, 0)
+
+    def test_other_mail_uses_normal_rules_without_bulk_filter(self):
+        result = check(parsed(self.FROM, "Jordan Lee from Contoso sent you a message",
+                              plain="I have a role you might like.", headers=UNSUB))
+        self.assertEqual((result.rule, result.category), (4, U), result.reason)
+        result = check(parsed(self.FROM, "Application sent to Northwind Labs",
+                              plain="Track your application here.", headers=UNSUB))
+        self.assertEqual((result.rule, result.category), (3, J), result.reason)
+        result = check(parsed("x@g.joinhandshake.com", "Have goals for 2027?", plain="Win $1K"))
+        self.assertEqual((result.rule, result.category), (5, N), result.reason)
+
+
+class LinkedInRulesTest(unittest.TestCase):
+    def test_table(self):
+        for subject, expected in (
+            ("Your application was sent to Acme", J),
+            ("Sam sent you a message", U),
+            ("You have 2 new messages", U),
+            ("You have 2 new invitations", N),
+            ("Software Engineer Intern: Microsoft hired near you", N),
+        ):
+            with self.subTest(subject):
+                result = check(parsed("LinkedIn <messages-noreply@linkedin.com>", subject,
+                                      plain="A recruiter viewed your role."))
+                self.assertEqual((result.rule, result.category), (0, expected), result.reason)
+
+    def test_lookalike_domain_is_not_matched(self):
+        self.assertNotEqual(check(parsed("x@notlinkedin.com", "Trending posts")).rule, 0)
+
+
+class BulkFilterTest(unittest.TestCase):
+    def test_weak_word_with_list_unsubscribe_is_not_job_related(self):
+        result = check(parsed("news@nytimes.example", "Extra Credit",
+                              plain="Read our interview.", headers=UNSUB))
+        self.assertEqual((result.rule, result.category), (6, N))
+        self.assertEqual(result.reason,
+                         "job word 'interview' in body, but bulk mail (List-Unsubscribe)")
+
+    def test_weak_word_without_list_unsubscribe_stays_unsure(self):
+        result = check(parsed("no-reply@leetcode.example", "Weekly Digest", plain="Interview prep"))
+        self.assertEqual((result.rule, result.category), (4, U))
+
+    def test_strong_phrase_with_list_unsubscribe_is_still_job_related(self):
+        result = check(parsed("hr@acme.example", "Hi", plain="Thanks for applying!", headers=UNSUB))
+        self.assertEqual((result.rule, result.category), (3, J))
+
+
+class SenderRulesConfigTest(unittest.TestCase):
+    def load(self, entry):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "sender_rules.json"
+            path.write_text(json.dumps({"senders": [entry]}), encoding="utf-8")
+            return load_sender_rules(path)
+
+    def test_bad_result_raises(self):
+        with self.assertRaises(ValueError):
+            self.load({"sender_ends_with": "x.com", "otherwise": "maybe"})
+        with self.assertRaises(ValueError):
+            self.load({"sender_ends_with": "x.com",
+                       "subject_rules": [{"contains": ["a"], "result": "jobish"}]})
+
+    def test_rule_without_conditions_raises(self):
+        with self.assertRaises(ValueError):
+            self.load({"sender_ends_with": "x.com",
+                       "subject_rules": [{"result": "unsure"}]})
+
+    def test_defaults(self):
+        [sender] = self.load({"sender_ends_with": "@X.com"})
+        self.assertEqual((sender.sender_ends_with, sender.otherwise, sender.bulk_filter),
+                         ("x.com", "normal_rules", True))
 
 
 def summary() -> None:

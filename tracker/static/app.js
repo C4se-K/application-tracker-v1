@@ -264,11 +264,19 @@ async function markHandled(id, button, status) {
       headers: { "Content-Type": "application/json" },
       body: "{}",
     });
-    if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+    if (!response.ok) {
+      const error = new Error(`${response.status} ${response.statusText}`);
+      error.status = response.status;
+      throw error;
+    }
   } catch (err) {
     button.disabled = false;
     button.textContent = "Handled action";
-    status.textContent = `Could not save (${err.message}).`;
+    // 404/405: the page and app.js are newer than the running Python process
+    // (static files are read from disk, routes are not). Say so plainly.
+    status.textContent = err.status === 404 || err.status === 405
+      ? `Could not save: the server is out of date (${err.message}). Restart tracker.web and reload the page.`
+      : `Could not save (${err.message}).`;
     return;
   }
   loadTickets();

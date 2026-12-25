@@ -105,7 +105,11 @@ h1, h2, h3 { margin: 0; }
 .detail-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .detail-head h2 { font-size: 24px; }
 .handled { margin-left: auto; display: flex; align-items: center; gap: 10px; }
-.handled-error { font-size: 14px; }
+.handled-error { font-size: 14px; font-weight: 600; max-width: 420px; }
+.handled-error:not(:empty) {
+  padding: 8px 12px; border-radius: 8px;
+  background: var(--rejected-bg); border: 1px solid #f3b4b4;
+}
 .handled-btn {
   font: inherit; font-size: 15px; font-weight: 600; padding: 10px 18px;
   border: 0; border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer;

@@ -7,14 +7,19 @@ logged by main.py in the ``process_errors`` table; the rest of the batch continu
 Pipeline:
 1. ``parse_message()`` flattens Gmail's nested payload/parts structure into a
    ``ParsedEmail`` with plain-text values.
-2. ``check()`` classifies it as job_related, not_job_related or unsure using the
-   phrase/domain lists in rules.json (repo root). The first matching rule wins:
+2. ``check()`` classifies it as job_related, not_job_related or unsure using
+   sender_rules.json and the phrase/domain lists in rules.json (repo root).
+   The first matching rule wins:
 
+   0. sender has its own rules        -> its subject rules decide, or it falls
+      (sender_rules.json)                through to rules 1-5 ("normal_rules")
    1. job alert / newsletter phrase  -> not_job_related
       (subject, sender name, Reply-To name and List-Id only; never the body)
    2. sender is a hiring platform     -> job_related
    3. strong application phrase       -> job_related
    4. weak job word                   -> unsure
+   6.   ... but the mail has a List-Unsubscribe header -> not_job_related
+        (bulk-mail filter; on unless the sender's rules set "bulk_filter": false)
    5. nothing matched                 -> not_job_related
 
 3. job_related and unsure emails go to ``update_ticket()``, which stores them on a
@@ -45,6 +50,7 @@ from .db import PROJECT_ROOT
 log = logging.getLogger("application-tracker")  # same logger as main.py
 
 RULES_PATH = PROJECT_ROOT / "rules.json"
+SENDER_RULES_PATH = PROJECT_ROOT / "sender_rules.json"
 
 
 @dataclass
@@ -280,7 +286,7 @@ class Category(str, Enum):
 
 @dataclass(frozen=True)
 class CheckResult:
-    """What ``check()`` decided, which rule (1-5) decided it, and why."""
+    """What ``check()`` decided, which rule (0-6) decided it, and why."""
 
     category: Category
     rule: int
@@ -301,6 +307,55 @@ def load_rules(path: Path = RULES_PATH) -> dict[str, tuple[str, ...]]:
         key: tuple(_normalise(str(item)) for item in data.get(key, []) if str(item).strip())
         for key in RULE_KEYS
     }
+
+
+NORMAL_RULES = "normal_rules"  # sender_rules.json "otherwise": fall through to rules 1-5
+
+
+@dataclass(frozen=True)
+class SubjectRule:
+    """One sender subject rule; matches when every condition given holds."""
+
+    starts_with: str | None  # whole word(s) at the start of the subject
+    contains: tuple[str, ...]  # any of these phrases (whole words); empty = no condition
+    result: Category
+
+
+@dataclass(frozen=True)
+class SenderRule:
+    """One entry of sender_rules.json."""
+
+    sender_ends_with: str  # domain; matches it and its subdomains
+    subject_rules: tuple[SubjectRule, ...]
+    otherwise: Category | str  # a Category, or NORMAL_RULES
+    bulk_filter: bool  # whether rule 6 (weak word + List-Unsubscribe) applies
+
+
+@functools.lru_cache(maxsize=None)
+def load_sender_rules(path: Path = SENDER_RULES_PATH) -> tuple[SenderRule, ...]:
+    """The per-sender rules from sender_rules.json, in file order. Cached per path.
+
+    Raises ValueError for an unknown result or "otherwise" value (e.g. a typo).
+    """
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    senders = []
+    for entry in data.get("senders", []):
+        subject_rules = []
+        for rule in entry.get("subject_rules", []):
+            starts = _normalise(rule.get("starts_with", "")) or None
+            contains = tuple(_normalise(p) for p in rule.get("contains", []) if p.strip())
+            if not starts and not contains:
+                raise ValueError(f"subject rule without conditions: {rule}")
+            subject_rules.append(SubjectRule(starts, contains, Category(rule["result"])))
+        otherwise = entry.get("otherwise", NORMAL_RULES)
+        senders.append(SenderRule(
+            sender_ends_with=_normalise(entry["sender_ends_with"]).lstrip("@."),
+            subject_rules=tuple(subject_rules),
+            otherwise=otherwise if otherwise == NORMAL_RULES else Category(otherwise),
+            bulk_filter=bool(entry.get("bulk_filter", True)),
+        ))
+    return tuple(senders)
 
 
 _QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'})
@@ -397,10 +452,60 @@ def _domain_is(domain: str, platform: str) -> bool:
 
 # --- classification ----------------------------------------------------------
 
-def check(email: ParsedEmail, rules: dict[str, tuple[str, ...]] | None = None) -> CheckResult:
-    """Classify an email with the rules.json lists. The first matching rule wins."""
+def _subject_rule_hit(rule: SubjectRule, subject: str) -> str | None:
+    """Description of why ``rule`` matches the subject, or None."""
+    text = _normalise(subject)
+    parts = []
+    if rule.starts_with:
+        # Exact word(s) at the start: "new" matches "New Software..." but not "News"/"Newsletter".
+        words = r"\s+".join(map(re.escape, rule.starts_with.split()))
+        if not re.match(words + r"(?!\w)", text):
+            return None
+        parts.append(f"starts with {rule.starts_with!r}")
+    if rule.contains:
+        hit = _find_phrase(rule.contains, [("subject", text)])
+        if not hit:
+            return None
+        parts.append(f"contains {hit[0]!r}")
+    return " and ".join(parts)
+
+
+def _sender_rule(email: ParsedEmail, sender_rules: tuple[SenderRule, ...]) -> SenderRule | None:
+    """The first sender rule whose domain matches the From address, if any."""
+    address = email.sender_address
+    domain = address.rsplit("@", 1)[1] if "@" in address else ""
+    for sender in sender_rules:
+        if domain and _domain_is(domain, sender.sender_ends_with):
+            return sender
+    return None
+
+
+def check(
+    email: ParsedEmail,
+    rules: dict[str, tuple[str, ...]] | None = None,
+    sender_rules: tuple[SenderRule, ...] | None = None,
+) -> CheckResult:
+    """Classify an email with sender_rules.json and rules.json. The first matching rule wins."""
     if rules is None:
         rules = load_rules()
+    if sender_rules is None:
+        sender_rules = load_sender_rules()
+
+    # 0. Sender has its own rules -> a matching subject rule, or "otherwise", decides
+    sender = _sender_rule(email, sender_rules)
+    if sender:
+        for rule in sender.subject_rules:
+            why = _subject_rule_hit(rule, email.subject)
+            if why:
+                return CheckResult(
+                    rule.result, 0, f"sender rule {sender.sender_ends_with}: subject {why}"
+                )
+        if sender.otherwise != NORMAL_RULES:
+            return CheckResult(
+                sender.otherwise, 0,
+                f"sender rule {sender.sender_ends_with}: no subject rule matched",
+            )
+    bulk_filter = sender.bulk_filter if sender else True
 
     # 1. Job alert or newsletter phrase -> not_job_related
     hit = _find_phrase(rules["alert_phrases"], _alert_fields(email))
@@ -427,6 +532,12 @@ def check(email: ParsedEmail, rules: dict[str, tuple[str, ...]] | None = None) -
     hit = _find_phrase(rules["weak_words"], _content_fields(email))
     if hit:
         word, where = hit
+        # 6. ... unless it is bulk mail (List-Unsubscribe) -> not_job_related
+        if bulk_filter and "list-unsubscribe" in email.headers:
+            return CheckResult(
+                Category.NOT_JOB_RELATED, 6,
+                f"job word {word!r} in {where}, but bulk mail (List-Unsubscribe)",
+            )
         return CheckResult(Category.UNSURE, 4, f"job word {word!r} in {where}")
 
     # 5. Nothing matched -> not_job_related
