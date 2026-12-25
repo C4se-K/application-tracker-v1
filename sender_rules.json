@@ -1,0 +1,21 @@
+{
+  "senders": [
+    {
+      "sender_ends_with": "joinhandshake.com",
+      "subject_rules": [
+        {"starts_with": "new", "contains": ["at"], "result": "not_job_related"},
+        {"contains": ["top applicant", "jobs near you"], "result": "not_job_related"}
+      ],
+      "otherwise": "normal_rules",
+      "bulk_filter": false
+    },
+    {
+      "sender_ends_with": "linkedin.com",
+      "subject_rules": [
+        {"contains": ["your application"], "result": "job_related"},
+        {"contains": ["sent you a message", "new message"], "result": "unsure"}
+      ],
+      "otherwise": "not_job_related"
+    }
+  ]
+}
