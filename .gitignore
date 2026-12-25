@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 *.db
+*.csv
 .env
 token.json
 credentials.json
